@@ -11,7 +11,17 @@ const opts = {
 };
 
 let seq = 0;
-type T = { at: string; mins: number; pnl: number; lot?: number; symbol?: string; dir?: "long" | "short"; price?: number };
+type T = {
+  at: string;
+  mins: number;
+  pnl: number;
+  lot?: number;
+  symbol?: string;
+  dir?: "long" | "short";
+  price?: number;
+  sl?: number | null;
+  tags?: string[];
+};
 /** Trades at UTC times "YYYY-MM-DDTHH:MM". */
 function make(list: T[]): InsightTrade[] {
   const trades = list.map((t) => {
@@ -23,6 +33,8 @@ function make(list: T[]): InsightTrade[] {
       quantity: t.lot ?? 0.1,
       pnl: t.pnl,
       entry_price: t.price ?? 2000,
+      stop_loss: t.sl === undefined ? 1990 : t.sl,
+      tags: t.tags ?? [],
       opened_at: open.toISOString(),
       closed_at: new Date(open.getTime() + t.mins * 60_000).toISOString(),
     };
@@ -117,6 +129,33 @@ describe("buildInsights", () => {
     );
     const impacts = mixed.map((i) => i.impact);
     expect(impacts).toEqual([...impacts].sort((a, b) => b - a));
+  });
+});
+
+describe("new rules from the report reviews", () => {
+  it("counts margin stop-outs", () => {
+    const stopOuts = [1, 2, 3].map((d) => ({ at: `2026-07-0${d}T22:00`, mins: 5, pnl: -100, tags: ["stop-out"], symbol: "GBPUSD" }));
+    const insight = buildInsights(make([...calm(12, () => 5), ...stopOuts]), opts).find((i) => i.id === "stop-out")!;
+    expect(insight.finding).toBe("3 posisi ditutup paksa karena margin tidak cukup, di 3 hari berbeda. Hasilnya -$300.00.");
+    expect(insight.rule).toContain("total lot");
+  });
+
+  it("warns when most positions have no stop loss", () => {
+    const naked = calm(12, (i) => (i % 2 ? 5 : -12)).map((t) => ({ ...t, sl: null }));
+    const insight = buildInsights(make([...naked, ...calm(3, () => 5, "GBPUSD")]), opts).find((i) => i.id === "no-sl")!;
+    expect(insight.finding).toContain("80% posisi (12) tidak punya stop loss tercatat");
+    expect(insight.tone).toBe("danger");
+  });
+
+  it("flags hedging and never says WIB for broker times", () => {
+    const hedgePairs = Array.from({ length: 6 }, (_, i) => [
+      { at: `2026-08-0${i + 1}T09:00`, mins: 60, pnl: 20, dir: "long" as const },
+      { at: `2026-08-0${i + 1}T09:01`, mins: 60, pnl: -30, dir: "short" as const },
+    ]).flat();
+    const insights = buildInsights(make([...calm(12, () => 4), ...hedgePairs]), opts);
+    expect(insights.find((i) => i.id === "hedge")!.finding).toContain("12 posisi dibuka atau ditahan saat ada posisi berlawanan");
+    expect(insights.every((i) => !i.finding.includes("WIB"))).toBe(true);
+    expect(insights.every((i) => i.id === "good" || i.rule.length > 0)).toBe(true);
   });
 });
 

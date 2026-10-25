@@ -8,7 +8,9 @@ import { labelEmotions, summarizeEmotions } from "@/lib/analytics/psychology";
 import { computeKpis, dailyPnl, equityCurve } from "@/lib/analytics/stats";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { AdvicePanel } from "@/components/advice-panel";
-import { buildInsights } from "@/lib/analytics/insights";
+import { ReviewSection } from "@/components/review-section";
+import { buildInsights, overlotThreshold } from "@/lib/analytics/insights";
+import { monthlyBreakdown, notableTrades, weeklyAdherence } from "@/lib/analytics/review";
 import { getSelectedAccount, getSettings } from "@/lib/data";
 import { dayKey, formatMoney, formatNumber, formatPercent, hourOfDay } from "@/lib/format";
 
@@ -43,6 +45,10 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
   const curve = equityCurve(closed, start);
   const labeled = labelEmotions(closed);
   const emotions = summarizeEmotions(labeled);
+  const overlot = overlotThreshold(closed);
+  const notable = notableTrades(labeled, overlot);
+  const months = monthlyBreakdown(labeled, dayKey);
+  const weekly = weeklyAdherence(labeled, overlot, dayKey);
   const insights = buildInsights(labeled, {
     currency,
     maxTradesPerDay: settings.max_trades_per_day,
@@ -55,7 +61,11 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
   const pf = kpis.profitFactor === Infinity ? "∞" : formatNumber(kpis.profitFactor);
   const cards = [
     { label: "Net P&L", value: formatMoney(kpis.netPnl, currency, { sign: true }), tone: kpis.netPnl, hint: `${kpis.trades} trade tertutup` },
-    { label: "Win rate", value: formatPercent(kpis.winRate), hint: `${kpis.wins} menang · ${kpis.losses} kalah` },
+    {
+      label: "Win rate",
+      value: formatPercent(kpis.winRate),
+      hint: `${kpis.wins} menang · ${kpis.losses} kalah${kpis.trades - kpis.wins - kpis.losses ? ` · ${kpis.trades - kpis.wins - kpis.losses} impas` : ""}`,
+    },
     { label: "Profit factor", value: pf, hint: "Total profit ÷ total rugi", tone: kpis.profitFactor == null ? 0 : kpis.profitFactor - 1 },
     { label: "Expectancy", value: formatMoney(kpis.expectancy, currency, { sign: true }), tone: kpis.expectancy ?? 0, hint: "Rata-rata hasil per trade" },
     {
@@ -108,6 +118,8 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
       </div>
 
       <AdvicePanel insights={insights} />
+
+      <ReviewSection notable={notable} months={months} weekly={weekly} currency={currency} />
 
       <section className="card p-5">
         <h2 className="mb-4 font-semibold">Kalender P&amp;L</h2>

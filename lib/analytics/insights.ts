@@ -5,9 +5,9 @@
 
 import { formatMoney, formatPercent } from "@/lib/format";
 import type { AccountCurrency } from "@/lib/types/trade";
-import type { LabeledTrade, PsychTrade } from "./psychology";
+import { afterBigDays, findHedges, isStopOut, stopLossCoverage, type ReviewTrade } from "./review";
 
-export type InsightTrade = LabeledTrade<PsychTrade & { entry_price: number }>;
+export type InsightTrade = ReviewTrade;
 
 export type Insight = {
   id: string;
@@ -15,8 +15,10 @@ export type Insight = {
   title: string;
   /** What the history shows, with the numbers. */
   finding: string;
-  /** One rule to follow. */
+  /** What to do about it. */
   advice: string;
+  /** The same advice as one short checklist rule ("" when there is none). */
+  rule: string;
   /** Money this habit cost (for ranking). */
   impact: number;
 };
@@ -74,6 +76,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
     const mult = mean(revenge.map((t) => t.emotionMeta.lotMultiplier ?? 1));
     insights.push({
       id: "revenge",
+      rule: "Setelah rugi, jeda 30 menit dan jangan menaikkan lot",
       tone: "danger",
       title: "Balas dendam setelah rugi",
       finding: `${revenge.length} trade dibuka rata-rata ${gap} menit setelah trade rugi, dengan lot ${mult.toFixed(1)}× lebih besar. Hasilnya ${money(revengeNet)} (win rate ${formatPercent(winRate(revenge), 0)}).`,
@@ -102,6 +105,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
     ];
     insights.push({
       id: "layering",
+      rule: "Maksimal 2 posisi searah per simbol, tidak menambah posisi yang rugi",
       tone: "danger",
       title: "Menumpuk posisi (FOMO / layering)",
       finding: parts.filter(Boolean).join(" "),
@@ -121,6 +125,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
       const overlotLoss = -sum(overlot.filter((t) => t.pnl! < 0).map((t) => t.pnl!));
       insights.push({
         id: "overlot",
+      rule: "Pakai lot dari kalkulator risiko untuk setiap entry",
         tone: "danger",
         title: "Lot terlalu besar (overlot)",
         finding: `${overlot.length} trade memakai lot ${lot(threshold)} atau lebih, 2× lot biasamu (${lot(usual)}). Hasilnya ${money(overlotNet)}, atau ${formatPercent(grossLoss ? overlotLoss / grossLoss : 0, 0)} dari seluruh rugimu.`,
@@ -136,6 +141,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
     const example = ladders.reduce((a, b) => (b.length > a.length ? b : a));
     insights.push({
       id: "martingale",
+      rule: "Lot tetap: tidak menaikkan lot saat menambah posisi",
       tone: "danger",
       title: "Lot dinaikkan bertahap (pola martingale / grid)",
       finding: `${ladders.length} kali kamu menambah posisi searah sambil menaikkan lot (misalnya ${lot(example[0].quantity)} → ${lot(example.at(-1)!.quantity)} dalam ${example.length} entry ${example[0].symbol}). Total ${money(ladderNet)}.`,
@@ -157,6 +163,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
       const net = sum(trades.map((t) => t.pnl!));
       insights.push({
         id: "risk-reward",
+      rule: "Target profit minimal sama dengan jarak stop loss",
         tone: net < 0 ? "danger" : "warn",
         title: "Rugi rata-rata lebih besar dari profit",
         finding: `Rata-rata profit ${money(avgWin)}, rata-rata rugi ${money(-avgLoss)} (rasio ${ratio.toFixed(2)} : 1). Dengan rasio ini kamu butuh win rate minimal ${formatPercent(needed, 0)} supaya impas; sekarang ${formatPercent(winRate(trades), 0)}.`,
@@ -176,6 +183,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
       const avgWin = wins.length ? mean(wins.map((t) => t.pnl!)) : 0;
       insights.push({
         id: "big-losses",
+      rule: "Rugi per trade maksimal 1–2% saldo",
         tone: "warn",
         title: "Beberapa rugi besar menghapus banyak profit",
         finding: `5 rugi terbesar = ${money(-worstSum)} (${formatPercent(share, 0)} dari total rugi).${avgWin > 0 ? ` Rugi terbesar ${money(worst[0].pnl!)} sama dengan ${Math.round(-worst[0].pnl! / avgWin)}× rata-rata profit.` : ""}`,
@@ -197,6 +205,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
       const longLosers = losses.filter((t) => Date.parse(t.closed_at!) - Date.parse(t.opened_at) > 2 * w);
       insights.push({
         id: "holding",
+      rule: "Keluar saat stop loss kena, tidak menunggu harga kembali",
         tone: "warn",
         title: "Posisi rugi ditahan terlalu lama",
         finding: `Posisi rugi ditahan rata-rata ${duration(l)}, posisi profit hanya ${duration(w)}. ${longLosers.length} posisi rugi yang ditahan lama menyumbang ${money(sum(longLosers.map((t) => t.pnl!)))}.`,
@@ -225,6 +234,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
     if (busyNet < 0) {
       insights.push({
         id: "overtrading",
+        rule: `Maksimal ${suggestedLimit} trade per hari`,
         tone: "warn",
         title: "Terlalu banyak trade dalam sehari",
         finding: `Di ${busy.length} hari dengan lebih dari ${limit} trade, hasilnya ${money(busyNet)}. Di hari-hari lain ${money(otherNet)}.`,
@@ -241,12 +251,13 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
   const bestHour = byHour.at(-1);
   if (worstHour && worstHour.net < 0) {
     const h = Number(worstHour.key);
-    const best = bestHour && bestHour.net > 0 && bestHour !== worstHour ? ` Jam terbaikmu ${pad(Number(bestHour.key))}:00 WIB (${money(bestHour.net)}).` : "";
+    const best = bestHour && bestHour.net > 0 && bestHour !== worstHour ? ` Jam terbaikmu ${pad(Number(bestHour.key))}:00 (${money(bestHour.net)}).` : "";
     insights.push({
       id: "hours",
+      rule: `Tidak entry jam ${pad(h)}:00–${pad((h + 1) % 24)}:00 (jam MT5)`,
       tone: "warn",
       title: "Jam trading yang paling merugikan",
-      finding: `Entry jam ${pad(h)}:00–${pad((h + 1) % 24)}:00 WIB menghasilkan ${money(worstHour.net)} dari ${worstHour.trades.length} trade.${best}`,
+      finding: `Entry jam ${pad(h)}:00–${pad((h + 1) % 24)}:00 menghasilkan ${money(worstHour.net)} dari ${worstHour.trades.length} trade.${best} Jam mengikuti waktu di MT5 (jam server broker).`,
       advice: "Kurangi atau hindari entry di jam itu, dan fokus di jam yang terbukti paling baik untukmu.",
       impact: -worstHour.net,
     });
@@ -261,6 +272,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
     const best = bestSymbol && bestSymbol.net > 0 ? ` Simbol terbaikmu ${bestSymbol.key} (${money(bestSymbol.net)}).` : "";
     insights.push({
       id: "symbols",
+      rule: `Kecilkan lot di ${worstSymbol.key} sampai setupnya jelas`,
       tone: "warn",
       title: `${worstSymbol.key} paling merugikan`,
       finding: `${worstSymbol.key}: ${money(worstSymbol.net)} dari ${worstSymbol.trades.length} trade, win rate ${formatPercent(winRate(worstSymbol.trades), 0)}.${best}`,
@@ -269,9 +281,73 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
     });
   }
 
+  // 10. Margin stop-outs ("[so …]" in MT5).
+  const stopOuts = trades.filter(isStopOut);
+  if (stopOuts.length) {
+    const net = sum(stopOuts.map((t) => t.pnl!));
+    const days = new Set(stopOuts.map((t) => opts.dayOf(t.closed_at!))).size;
+    insights.push({
+      id: "stop-out",
+      tone: "danger",
+      rule: "Cek total lot terbuka sebelum entry supaya tidak sampai stop-out",
+      title: "Posisi ditutup paksa broker (stop-out)",
+      finding: `${stopOuts.length} posisi ditutup paksa karena margin tidak cukup, di ${days} hari berbeda. Hasilnya ${money(net)}.`,
+      advice:
+        "Stop-out terjadi saat total lot terlalu besar dibanding saldo. Batasi total lot yang terbuka bersamaan, dan pasang stop loss di setiap posisi supaya rugi berhenti sebelum broker menutup paksa.",
+      impact: Math.max(0, -net),
+    });
+  }
+
+  // 11. Positions without a stop loss.
+  const coverage = stopLossCoverage(trades);
+  if (coverage.without >= 10 && coverage.share >= 0.3) {
+    insights.push({
+      id: "no-sl",
+      tone: coverage.withoutNet < 0 && coverage.share >= 0.5 ? "danger" : "warn",
+      rule: "Pasang stop loss sebelum menekan buy/sell",
+      title: "Banyak posisi tanpa stop loss",
+      finding: `${formatPercent(coverage.share, 0)} posisi (${coverage.without}) tidak punya stop loss tercatat, hasilnya ${money(coverage.withoutNet)}. Posisi yang ber-SL: ${money(coverage.withNet)}.`,
+      advice:
+        "Tentukan dan pasang SL sebelum entry, lalu jangan digeser menjauh. Laporan MT5 hanya menyimpan SL terakhir, jadi SL yang dihapus sebelum posisi ditutup tercatat kosong.",
+      impact: Math.max(0, -coverage.withoutNet) * 0.5,
+    });
+  }
+
+  // 12. Hedging: opposite positions on the same symbol open at the same time.
+  const hedges = findHedges(trades);
+  const hedged = trades.filter((t) => hedges.has(t.id));
+  const hedgedNet = sum(hedged.map((t) => t.pnl!));
+  if (hedged.length >= 10 && hedgedNet < 0) {
+    insights.push({
+      id: "hedge",
+      tone: "warn",
+      rule: "Tidak membuka posisi berlawanan untuk mengunci rugi",
+      title: "Posisi berlawanan terbuka bersamaan (hedge)",
+      finding: `${hedged.length} posisi dibuka atau ditahan saat ada posisi berlawanan di simbol yang sama, total ${money(hedgedNet)}. Profit satu sisi bisa terlihat besar padahal hasil gabungannya rugi.`,
+      advice:
+        "Hedge mengunci rugi, bukan menghapusnya, dan membuat dua posisi harus dikelola. Lebih baik cut loss sesuai SL, lalu tunggu setup baru.",
+      impact: -hedgedNet * 0.5,
+    });
+  }
+
+  // 13. The day after a big profit day.
+  const after = afterBigDays(trades, opts.dayOf);
+  if (after && after.nextDayAvg < 0 && after.nextDayAvg < after.allDaysAvg) {
+    insights.push({
+      id: "after-big-day",
+      tone: "warn",
+      rule: "Setelah hari profit besar, pakai lot dan batas yang sama",
+      title: "Hari setelah profit besar sering rugi",
+      finding: `Setelah ${after.bigDays} hari dengan profit besar (≥ ${money(after.threshold)}), hari trading berikutnya rata-rata ${money(after.nextDayAvg)}. Rata-rata semua hari ${money(after.allDaysAvg)}.`,
+      advice: "Mulai hari setelah profit besar dengan lot, batas rugi dan jumlah trade yang sama. Profit kemarin bukan alasan untuk lebih agresif.",
+      impact: -after.nextDayAvg * after.bigDays,
+    });
+  }
+
   if (!insights.length) {
     insights.push({
       id: "good",
+      rule: "",
       tone: "good",
       title: "Tidak ada kebiasaan merugikan yang menonjol",
       finding: `Dari ${trades.length} trade, tidak terlihat pola revenge, layering, overlot atau rasio risiko yang buruk.`,

@@ -20,7 +20,7 @@ export default function ImporPage() {
       <ImportClient />
       <p className="text-xs text-muted">
         Tips: di MT5 HP buka History → Posisi, lalu ketuk tiap trade agar waktu buka, S/L dan ID posisi ikut terlihat.
-        Jam dibaca apa adanya dan disimpan sebagai WIB.
+        Jam dibaca apa adanya, sama seperti yang tampil di MT5 (jam server broker).
       </p>
     </div>
   );

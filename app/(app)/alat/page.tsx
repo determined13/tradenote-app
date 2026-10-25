@@ -1,13 +1,18 @@
-import { OctagonX, ShieldCheck, TriangleAlert } from "lucide-react";
+import { BookOpen, OctagonX, ShieldCheck, TriangleAlert } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
+import { buildInsights, overlotThreshold } from "@/lib/analytics/insights";
 import { labelEmotions } from "@/lib/analytics/psychology";
+import { lastDayLesson, type DayLesson } from "@/lib/analytics/review";
+import type { AccountCurrency } from "@/lib/types/trade";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { getSelectedAccount, getSettings } from "@/lib/data";
-import { dayKey, formatMoney } from "@/lib/format";
+import { dayKey, formatMoney, hourOfDay, pnlColor } from "@/lib/format";
 import { Checklist } from "./checklist";
 import { LotCalculator } from "./lot-calculator";
+import { PlanCheck, type PlanContext } from "./plan-check";
+import { RulesFromData } from "./rules-from-data";
 
 export const metadata: Metadata = { title: "Checklist & Lot · TradeNote" };
 
@@ -16,7 +21,7 @@ export default function AlatPage({ searchParams }: PageProps<"/alat">) {
     <div className="flex flex-col gap-6">
       <header>
         <h1 className="text-2xl font-semibold">Checklist &amp; kalkulator lot</h1>
-        <p className="mt-1 text-sm text-muted">Cek aturan risiko harian sebelum entry, lalu hitung lot yang aman.</p>
+        <p className="mt-1 text-sm text-muted">Pelajaran kemarin, aturan risiko hari ini, cek rencana trade, lalu hitung lot yang aman.</p>
       </header>
       <Suspense fallback={<div className="card h-96 animate-pulse" />}>
         <Tools searchParams={searchParams} />
@@ -37,9 +42,23 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
   const closed = trades.filter((t) => t.status === "closed");
   const todays = closed.filter((t) => t.closed_at && dayKey(t.closed_at) === today);
   const todayPnl = Math.round(todays.reduce((s, t) => s + (t.pnl ?? 0), 0) * 100) / 100;
-  const revengeToday = labelEmotions(closed).filter(
-    (t) => t.emotion === "REVENGE TRADING" && dayKey(t.opened_at) === today,
-  ).length;
+  const labeled = labelEmotions(closed);
+  const revengeToday = labeled.filter((t) => t.emotion === "REVENGE TRADING" && dayKey(t.opened_at) === today).length;
+  const overlot = overlotThreshold(closed);
+  const lesson = lastDayLesson(labeled, overlot, dayKey);
+  const rules = buildInsights(labeled, {
+    currency,
+    maxTradesPerDay: settings.max_trades_per_day,
+    riskPct: settings.risk_per_trade_pct,
+    dayOf: dayKey,
+    hourOf: hourOfDay,
+  })
+    .filter((i) => i.rule)
+    .map(({ rule, title }) => ({ rule, title }));
+  const last = closed.reduce<(typeof closed)[number] | null>(
+    (latest, t) => (!latest || t.closed_at! > latest.closed_at! ? t : latest),
+    null,
+  );
 
   const lossHit = maxDailyLoss != null && todayPnl <= -maxDailyLoss;
   const countHit = settings.max_trades_per_day != null && todays.length >= settings.max_trades_per_day;
@@ -47,10 +66,22 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
 
   const netPnl = closed.reduce((s, t) => s + (t.pnl ?? 0), 0);
   const balance = startingBalance != null ? Math.round((startingBalance + netPnl) * 100) / 100 : null;
+  const planContext: PlanContext = {
+    currency,
+    balance,
+    riskPct: settings.risk_per_trade_pct,
+    maxDailyLoss,
+    maxTradesPerDay: settings.max_trades_per_day,
+    todayPnl,
+    todayTrades: todays.length,
+    lastClosed: last ? { pnl: last.pnl ?? 0, closedAtMs: Date.parse(last.closed_at!), quantity: last.quantity } : null,
+    overlotThreshold: overlot,
+  };
 
   return (
     <div className="flex flex-col gap-6">
       <AccountSwitcher accounts={accounts} currentId={account?.id ?? null} basePath="/alat" />
+      {lesson && <LessonCard lesson={lesson} currency={currency} />}
       <div className="grid gap-6 lg:grid-cols-[360px_1fr]">
         <div className="flex flex-col gap-6">
           <section className="card flex flex-col gap-4 p-5">
@@ -96,7 +127,26 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
             <h2 className="font-semibold">Checklist sebelum entry</h2>
             <Checklist items={settings.checklist} today={today} />
           </section>
+
+          <section className="card flex flex-col gap-3 p-5">
+            <div>
+              <h2 className="font-semibold">Aturan dari datamu</h2>
+              <p className="mt-1 text-sm text-muted">Dihitung dari kebiasaan yang paling merugikan di akun ini.</p>
+            </div>
+            <RulesFromData rules={rules} checklist={settings.checklist} />
+          </section>
         </div>
+
+        <div className="flex flex-col gap-6">
+        <section className="card flex flex-col gap-4 p-5">
+          <div>
+            <h2 className="font-semibold">Cek rencana trade</h2>
+            <p className="mt-1 text-sm text-muted">
+              Sebelum entry: rencanamu dinilai dari risiko per trade, batas harian dan pola emosi.
+            </p>
+          </div>
+          <PlanCheck key={account?.id ?? "none"} context={planContext} />
+        </section>
 
         <section className="card flex flex-col gap-4 p-5">
           <div>
@@ -110,8 +160,41 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
             currency={currency}
           />
         </section>
+        </div>
       </div>
     </div>
+  );
+}
+
+function LessonCard({ lesson, currency }: { lesson: DayLesson; currency: AccountCurrency }) {
+  const day = new Intl.DateTimeFormat("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }).format(
+    new Date(`${lesson.day}T00:00:00Z`),
+  );
+  return (
+    <section className="card flex flex-col gap-3 border-accent/30 p-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="flex items-center gap-2 font-semibold">
+          <BookOpen className="size-4 text-accent" /> Pelajaran dari hari trading terakhir
+        </h2>
+        <span className="text-sm text-muted">
+          {day} · {lesson.trades} trade ·{" "}
+          <span className={`num ${pnlColor(lesson.net)}`}>{formatMoney(lesson.net, currency, { sign: true })}</span>
+        </span>
+      </div>
+      {lesson.breaks.length > 0 && (
+        <ul className="flex flex-wrap gap-2 text-xs">
+          {lesson.breaks.map((b) => (
+            <li key={b.label} className="rounded-md border border-border px-2 py-1 text-muted">
+              {b.label}: {b.count} trade · <span className={pnlColor(b.pnl)}>{formatMoney(b.pnl, currency, { sign: true })}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="text-sm">
+        <span className="font-semibold">Fokus sesi berikutnya: </span>
+        {lesson.lesson}
+      </p>
+    </section>
   );
 }
 

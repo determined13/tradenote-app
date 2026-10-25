@@ -83,7 +83,38 @@ function rowsAfter(lines: string[], headerIndex: number) {
   return rows;
 }
 
-function parsePositions(lines: string[], headerIndex: number): ExtractedTrade[] {
+export type CloseReason = "stop-out" | "sl" | "tp";
+
+/** MT5 deal comments: "[so 17.04%/…]" stop-out, "[sl 4052.04]" stop loss, "[tp 4421.82]" take profit. */
+export function closeReason(comment: string | undefined): CloseReason | null {
+  const code = comment?.trim().match(/^\[(so|sl|tp)\b/i)?.[1]?.toLowerCase();
+  return code === "so" ? "stop-out" : code === "sl" ? "sl" : code === "tp" ? "tp" : null;
+}
+
+/** Close reasons from a Deals table, keyed by "symbol|time|price" and "symbol|time". */
+function closeReasonsFromDeals(lines: string[], headerIndex: number) {
+  const col = columnFinder(cellsOf(lines[headerIndex]));
+  const c = {
+    time: col(["time", "open time"]),
+    symbol: col(["symbol", "item"]),
+    entry: col(["entry", "direction"]),
+    price: col(["price"]),
+    comment: col(["comment"]),
+  };
+  const reasons = new Map<string, CloseReason>();
+  if (c.comment < 0) return reasons;
+  for (const r of rowsAfter(lines, headerIndex)) {
+    const entry = (r[c.entry] ?? "").toLowerCase();
+    if (entry !== "out" && entry !== "out by") continue;
+    const reason = closeReason(r[c.comment]);
+    if (!reason) continue;
+    reasons.set(`${r[c.symbol]}|${r[c.time]}|${num(r[c.price])}`, reason);
+    reasons.set(`${r[c.symbol]}|${r[c.time]}`, reason);
+  }
+  return reasons;
+}
+
+function parsePositions(lines: string[], headerIndex: number, reasons = new Map<string, CloseReason>()): ExtractedTrade[] {
   const col = columnFinder(cellsOf(lines[headerIndex]));
   const c = {
     openTime: col(["time", "open time"]),
@@ -118,6 +149,10 @@ function parsePositions(lines: string[], headerIndex: number): ExtractedTrade[] 
       ticket: r[c.ticket] || null,
       stop_loss: num(r[c.sl]) || null,
       take_profit: num(r[c.tp]) || null,
+      close_reason:
+        reasons.get(`${r[c.symbol]}|${r[c.closeTime]}|${num(r[c.closePrice])}`) ??
+        reasons.get(`${r[c.symbol]}|${r[c.closeTime]}`) ??
+        null,
     };
     if (trade.symbol && trade.volume > 0 && trade.open_price > 0 && trade.close_price > 0 && Number.isFinite(trade.profit)) {
       trades.push(trade);
@@ -137,6 +172,7 @@ type Deal = {
   commission: number;
   swap: number;
   profit: number;
+  comment: string;
 };
 
 // Contract sizes tried when matching closes to opens: metals/oil, forex, crypto/indices, silver.
@@ -155,6 +191,7 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
     commission: col(["commission"]),
     swap: col(["swap"]),
     profit: col(["profit"]),
+    comment: col(["comment"]),
   };
 
   const deals: Deal[] = [];
@@ -172,6 +209,7 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
       commission: num(r[c.commission]) || 0,
       swap: num(r[c.swap]) || 0,
       profit: num(r[c.profit]) || 0,
+      comment: c.comment >= 0 ? (r[c.comment] ?? "") : "",
     });
   }
 
@@ -232,6 +270,7 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
       ticket: deal.ticket,
       stop_loss: null,
       take_profit: null,
+      close_reason: closeReason(deal.comment),
     });
   }
 
@@ -246,15 +285,18 @@ export function parseStatement(text: string): StatementResult | null {
     lines,
     (h) => h.includes("position") && h.includes("profit") && h.filter((x) => x === "price").length >= 2,
   );
-  if (positionsHeader >= 0) {
-    const trades = parsePositions(lines, positionsHeader);
-    if (trades.length) return { format: "positions", trades, unmatched: 0, ...header };
-  }
-
   const dealsHeader = findHeader(
     lines,
     (h) => (h.includes("entry") || h.includes("direction")) && h.includes("profit") && (h.includes("symbol") || h.includes("item")),
   );
+
+  if (positionsHeader >= 0) {
+    // Positions have no comment column; stop-outs are marked on the closing deals.
+    const reasons = dealsHeader >= 0 ? closeReasonsFromDeals(lines, dealsHeader) : undefined;
+    const trades = parsePositions(lines, positionsHeader, reasons);
+    if (trades.length) return { format: "positions", trades, unmatched: 0, ...header };
+  }
+
   if (dealsHeader >= 0) {
     const { trades, unmatched } = parseDeals(lines, dealsHeader);
     if (trades.length || unmatched) return { format: "deals", trades, unmatched, ...header };

@@ -30,6 +30,8 @@ export const extractedTradeSchema = z.object({
     .transform((v) => (v == null ? null : (String(v).match(/\d{3,}/)?.[0] ?? null))),
   stop_loss: nullableNumber,
   take_profit: nullableNumber,
+  /** Why MT5 closed the position, when the report says so. */
+  close_reason: z.enum(["stop-out", "sl", "tp"]).nullable().optional().transform((v) => v ?? null),
 });
 export type ExtractedTrade = z.infer<typeof extractedTradeSchema>;
 
@@ -114,6 +116,8 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
       opened_at: openedAt,
       closed_at: closedAt,
       ticket: trade.ticket,
+      // Close reasons are kept as tags, e.g. "stop-out" for a margin stop-out.
+      tags: trade.close_reason ? [trade.close_reason] : [],
       source,
       import_fingerprint: fingerprint,
     });
