@@ -7,8 +7,10 @@ import { PnlCalendar } from "@/components/pnl-calendar";
 import { labelEmotions, summarizeEmotions } from "@/lib/analytics/psychology";
 import { computeKpis, dailyPnl, equityCurve } from "@/lib/analytics/stats";
 import { AccountSwitcher } from "@/components/account-switcher";
-import { getSelectedAccount } from "@/lib/data";
-import { dayKey, formatMoney, formatNumber, formatPercent } from "@/lib/format";
+import { AdvicePanel } from "@/components/advice-panel";
+import { buildInsights } from "@/lib/analytics/insights";
+import { getSelectedAccount, getSettings } from "@/lib/data";
+import { dayKey, formatMoney, formatNumber, formatPercent, hourOfDay } from "@/lib/format";
 
 export default function DashboardPage({ searchParams }: PageProps<"/">) {
   return (
@@ -20,7 +22,7 @@ export default function DashboardPage({ searchParams }: PageProps<"/">) {
 
 async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">) {
   const { bulan, akun } = await searchParams;
-  const { accounts, account, trades } = await getSelectedAccount(akun);
+  const [{ accounts, account, trades }, settings] = await Promise.all([getSelectedAccount(akun), getSettings()]);
   if (!account) return <EmptyState />;
   const currency = account.currency;
   const today = dayKey(new Date());
@@ -39,7 +41,15 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
   const start = account.starting_balance ?? 0;
   const kpis = computeKpis(closed, account.starting_balance);
   const curve = equityCurve(closed, start);
-  const emotions = summarizeEmotions(labelEmotions(closed));
+  const labeled = labelEmotions(closed);
+  const emotions = summarizeEmotions(labeled);
+  const insights = buildInsights(labeled, {
+    currency,
+    maxTradesPerDay: settings.max_trades_per_day,
+    riskPct: settings.risk_per_trade_pct,
+    dayOf: dayKey,
+    hourOf: hourOfDay,
+  });
   const days = dailyPnl(closed, dayKey);
 
   const pf = kpis.profitFactor === Infinity ? "∞" : formatNumber(kpis.profitFactor);
@@ -96,6 +106,8 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
         </section>
         <EmotionInsight summary={emotions} currency={currency} />
       </div>
+
+      <AdvicePanel insights={insights} />
 
       <section className="card p-5">
         <h2 className="mb-4 font-semibold">Kalender P&amp;L</h2>

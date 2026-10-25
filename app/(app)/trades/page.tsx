@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
 import { EmotionBadge } from "@/components/emotion-badge";
+import { overlotThreshold } from "@/lib/analytics/insights";
 import { labelEmotions } from "@/lib/analytics/psychology";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { getSelectedAccount } from "@/lib/data";
@@ -52,6 +53,7 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
   }
 
   const labeled = labelEmotions(closed).reverse(); // newest first
+  const overlot = overlotThreshold(closed);
   const pages = Math.max(1, Math.ceil(labeled.length / PAGE_SIZE));
   const page = Math.min(pages, Math.max(1, Number(typeof hal === "string" ? hal : 1) || 1));
   const shown = labeled.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -95,7 +97,16 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
                   <td className={`px-2 py-2.5 ${t.direction === "long" ? "text-profit" : "text-loss"}`}>
                     {t.direction === "long" ? "Buy" : "Sell"}
                   </td>
-                  <td className="num px-2 py-2.5 text-right">{formatNumber(t.quantity)}</td>
+                  <td className="num px-2 py-2.5 text-right">
+                    <span className="inline-flex items-center justify-end gap-1.5">
+                      {overlot != null && t.quantity >= overlot - 1e-9 && (
+                        <span title="Lot minimal 2× lot biasamu" className="rounded border border-loss/40 px-1 font-mono text-[9px] font-semibold text-loss">
+                          OVERLOT
+                        </span>
+                      )}
+                      {formatNumber(t.quantity)}
+                    </span>
+                  </td>
                   <td className="num whitespace-nowrap px-2 py-2.5 text-right text-muted">
                     {formatNumber(t.entry_price, 5)} → {formatNumber(t.exit_price, 5)}
                   </td>

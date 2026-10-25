@@ -96,6 +96,13 @@ export function dayKey(iso: string | Date) {
   return dayFormat.format(typeof iso === "string" ? new Date(iso) : iso);
 }
 
+const hourFormat = new Intl.DateTimeFormat("en-US", { timeZone: APP_TIME_ZONE, hour: "numeric", hourCycle: "h23" });
+
+/** Hour 0–23 of a timestamp in WIB. */
+export function hourOfDay(iso: string) {
+  return Number(hourFormat.format(new Date(iso))) % 24;
+}
+
 export function pnlColor(value: number | null | undefined) {
   if (!value) return "text-muted";
   return value > 0 ? "text-profit" : "text-loss";

@@ -14,6 +14,8 @@ export const EMOTION_RULES = {
 
 export type PsychTrade = {
   id: string;
+  /** Optional: lets the advice engine spot adding to a losing position. */
+  entry_price?: number;
   symbol: string;
   direction: "long" | "short";
   quantity: number;
@@ -26,6 +28,17 @@ export type LabeledTrade<T extends PsychTrade = PsychTrade> = T & {
   emotion: EmotionLabel;
   /** Why the label was given, in Indonesian. */
   emotionReason: string;
+  /** The numbers behind the label, used by the advice engine. */
+  emotionMeta: {
+    /** Revenge: minutes between the losing close and this entry. */
+    gapMinutes?: number;
+    /** Revenge: this lot ÷ the losing trade's lot. */
+    lotMultiplier?: number;
+    /** Layering: stacked on a position that was still open. */
+    stacked?: boolean;
+    /** Layering: entry price of the previous same-side entry. */
+    previousEntryPrice?: number;
+  };
 };
 
 const MINUTE = 60_000;
@@ -52,7 +65,7 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
   //   long earlier positions stay open.
   const pending = new MinHeap<{ closeMs: number; index: number }>((a, b) => a.closeMs - b.closeMs || a.index - b.index);
   let lastClosed: { closeMs: number; index: number } | null = null;
-  const sides = new Map<string, { lastEntryMs: number; openUntilMs: number }>();
+  const sides = new Map<string, Side>();
 
   return sorted.map((trade, index) => {
     const openedAt = time(trade.opened_at);
@@ -68,7 +81,11 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
 
     if (trade.closed_at) pending.push({ closeMs: time(trade.closed_at), index });
     const closeMs = trade.closed_at ? time(trade.closed_at) : Infinity;
-    sides.set(key, { lastEntryMs: openedAt, openUntilMs: Math.max(side?.openUntilMs ?? -Infinity, closeMs) });
+    sides.set(key, {
+      lastEntryMs: openedAt,
+      lastEntryPrice: trade.entry_price,
+      openUntilMs: Math.max(side?.openUntilMs ?? -Infinity, closeMs),
+    });
     return result;
   });
 
@@ -76,7 +93,7 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
     trade: T,
     openedAt: number,
     previous: T | null,
-    side: { lastEntryMs: number; openUntilMs: number } | undefined,
+    side: Side | undefined,
   ): LabeledTrade<T> {
     if (previous && (previous.pnl ?? 0) < 0) {
       const gap = openedAt - time(previous.closed_at!);
@@ -85,6 +102,7 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
           ...trade,
           emotion: "REVENGE TRADING",
           emotionReason: `Masuk ${minutes(gap)} menit setelah rugi, lot naik ${lot(previous.quantity)} → ${lot(trade.quantity)}`,
+          emotionMeta: { gapMinutes: minutes(gap), lotMultiplier: trade.quantity / previous.quantity },
         };
       }
     }
@@ -93,6 +111,7 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
         ...trade,
         emotion: "FOMO / LAYERING",
         emotionReason: `Menumpuk posisi ${trade.symbol} saat posisi sebelumnya masih terbuka`,
+        emotionMeta: { stacked: true, previousEntryPrice: side.lastEntryPrice },
       };
     }
     if (side && openedAt - side.lastEntryMs <= rules.layeringWindowMinutes * MINUTE) {
@@ -100,11 +119,14 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
         ...trade,
         emotion: "FOMO / LAYERING",
         emotionReason: `Entry ${trade.symbol} lagi ${minutes(openedAt - side.lastEntryMs)} menit setelah entry sebelumnya`,
+        emotionMeta: { stacked: false, previousEntryPrice: side.lastEntryPrice },
       };
     }
-    return { ...trade, emotion: "TENANG", emotionReason: "Tidak ada pola emosi" };
+    return { ...trade, emotion: "TENANG", emotionReason: "Tidak ada pola emosi", emotionMeta: {} };
   }
 }
+
+type Side = { lastEntryMs: number; lastEntryPrice?: number; openUntilMs: number };
 
 /** Small binary heap (smallest first). */
 class MinHeap<T> {
