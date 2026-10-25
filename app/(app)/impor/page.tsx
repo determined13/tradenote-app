@@ -1,0 +1,27 @@
+import type { Metadata } from "next";
+import { ImportClient } from "./import-client";
+
+export const metadata: Metadata = { title: "Impor trade · TradeNote" };
+
+// Reading screenshots can take a while when Gemini is busy and falls back to
+// another model, so allow the import Server Actions up to 2 minutes.
+export const maxDuration = 120;
+
+export default function ImporPage() {
+  return (
+    <div className="flex flex-col gap-6">
+      <header>
+        <h1 className="text-2xl font-semibold">Impor trade</h1>
+        <p className="mt-1 max-w-2xl text-sm text-muted">
+          Upload screenshot tab History di MT5 HP, atau paste laporan harian dari broker. AI membaca semua trade,
+          kamu cek sebentar, lalu simpan. Tidak perlu ketik satu per satu.
+        </p>
+      </header>
+      <ImportClient />
+      <p className="text-xs text-muted">
+        Tips: di MT5 HP buka History → Posisi, lalu ketuk tiap trade agar waktu buka, S/L dan ID posisi ikut terlihat.
+        Jam dibaca apa adanya dan disimpan sebagai WIB.
+      </p>
+    </div>
+  );
+}

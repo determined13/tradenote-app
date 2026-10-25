@@ -1,0 +1,111 @@
+import { describe, expect, it } from "vitest";
+import { extractedTradeSchema, inferMarket, parseMt5Time, toTradeRows, type ExtractedTrade } from "./mt5";
+
+const base: ExtractedTrade = extractedTradeSchema.parse({
+  symbol: "XAUUSD",
+  side: "Sell",
+  volume: 0.02,
+  open_price: 2650.5,
+  close_price: 2645.3,
+  open_time: "2024.11.05 14:01:09",
+  close_time: "2024.11.05 14:23:11",
+  profit: 10.4,
+  swap: -0.5,
+  commission: -0.14,
+  ticket: "#5123456",
+  stop_loss: 0,
+  take_profit: 2640,
+});
+
+describe("parseMt5Time", () => {
+  it("reads MT5 dotted dates as WIB", () => {
+    expect(parseMt5Time("2024.11.05 14:23:11")).toBe("2024-11-05T14:23:11+07:00");
+  });
+  it("accepts dashes and missing seconds", () => {
+    expect(parseMt5Time("2024-1-5 9:05")).toBe("2024-01-05T09:05:00+07:00");
+  });
+  it("returns null for junk", () => {
+    expect(parseMt5Time("kemarin")).toBeNull();
+    expect(parseMt5Time(null)).toBeNull();
+  });
+});
+
+describe("inferMarket", () => {
+  it.each([
+    ["XAUUSDm", "commodities"],
+    ["EURUSD.pro", "forex"],
+    ["BTCUSD", "crypto"],
+    ["US30", "indices"],
+    ["NAS100", "indices"],
+    ["AAPL", "other"],
+  ])("%s → %s", (symbol, market) => expect(inferMarket(symbol)).toBe(market));
+});
+
+describe("toTradeRows", () => {
+  it("maps an MT5 position to a closed trade", () => {
+    const { rows, rejected } = toTradeRows([base], "screenshot");
+    expect(rejected).toEqual([]);
+    expect(rows[0]).toMatchObject({
+      symbol: "XAUUSD",
+      market: "commodities",
+      direction: "short",
+      status: "closed",
+      entry_price: 2650.5,
+      exit_price: 2645.3,
+      quantity: 0.02,
+      stop_loss: null, // 0 means "not set" in MT5
+      take_profit: 2640,
+      fees: 0.14,
+      swap: -0.5,
+      pnl: 9.76, // 10.40 - 0.50 - 0.14
+      opened_at: "2024-11-05T14:01:09+07:00",
+      closed_at: "2024-11-05T14:23:11+07:00",
+      ticket: "5123456",
+      source: "screenshot",
+      import_fingerprint: "T:5123456",
+    });
+  });
+
+  it("treats a positive commission as a cost too", () => {
+    const { rows } = toTradeRows([{ ...base, commission: 0.14 }], "broker_report");
+    expect(rows[0].pnl).toBe(9.76);
+  });
+
+  it("uses the close time as open time when only one time is shown", () => {
+    const { rows } = toTradeRows([{ ...base, open_time: null }], "screenshot");
+    expect(rows[0].opened_at).toBe(rows[0].closed_at);
+  });
+
+  it("keeps one copy of a trade seen in two screenshots", () => {
+    const noTicket = { ...base, ticket: null };
+    const { rows } = toTradeRows([base, base, noTicket, { ...noTicket }], "screenshot");
+    expect(rows).toHaveLength(2);
+    expect(rows[1].import_fingerprint).toMatch(/^S\|XAUUSD\|sell\|0\.02\|2650\.5\|2645\.3\|2024-11-05T14:23\|10\.4$/);
+  });
+
+  it("rejects trades with unreadable or impossible times", () => {
+    const { rows, rejected } = toTradeRows(
+      [
+        { ...base, close_time: null },
+        { ...base, ticket: "2", open_time: "2024.11.05 15:00:00" },
+      ],
+      "screenshot",
+    );
+    expect(rows).toHaveLength(0);
+    expect(rejected.map((r) => r.reason)).toEqual(["Waktu tutup tidak terbaca", "Waktu buka setelah waktu tutup"]);
+  });
+
+  it("keeps only the digits of a ticket", () => {
+    const parse = (ticket: unknown) => extractedTradeSchema.parse({ ...base, ticket }).ticket;
+    expect(parse("#81234567")).toBe("81234567");
+    expect(parse("81234567Function(Swap: 0.00) -> swap: 0")).toBe("81234567");
+    expect(parse(81234567)).toBe("81234567");
+    expect(parse("n/a")).toBeNull();
+    expect(parse(null)).toBeNull();
+  });
+
+  it("schema rejects invalid sides and prices", () => {
+    expect(extractedTradeSchema.safeParse({ ...base, side: "long" }).success).toBe(false);
+    expect(extractedTradeSchema.safeParse({ ...base, open_price: 0 }).success).toBe(false);
+  });
+});

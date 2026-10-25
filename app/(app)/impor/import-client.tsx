@@ -1,0 +1,371 @@
+"use client";
+
+import { ImagePlus, Loader2, ScanText, Trash2, X } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/format";
+import { MAX_IMAGES, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
+import { toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
+import { bacaLaporan, bacaScreenshot, simpanImpor, type SaveResult } from "./actions";
+
+type Mode = "screenshot" | "broker_report";
+type Picked = { id: string; file: File; url: string };
+
+export function ImportClient() {
+  const [mode, setMode] = useState<Mode>("screenshot");
+  const [picked, setPicked] = useState<Picked[]>([]);
+  const [report, setReport] = useState("");
+  const [trades, setTrades] = useState<ExtractedTrade[] | null>(null);
+  const [excluded, setExcluded] = useState<Set<string>>(new Set());
+  const [message, setMessage] = useState<{ tone: "error" | "info"; text: string } | null>(null);
+  const [saved, setSaved] = useState<Extract<SaveResult, { ok: true }> | null>(null);
+  const [reading, startReading] = useTransition();
+  const [saving, startSaving] = useTransition();
+
+  const preview = useMemo(() => (trades ? toTradeRows(trades, mode) : null), [trades, mode]);
+  const selectedCount = preview ? preview.rows.filter((r) => !excluded.has(r.import_fingerprint!)).length : 0;
+
+  // Free preview image memory when files are removed or the page closes.
+  const urls = useRef<string[]>([]);
+  useEffect(() => {
+    urls.current = picked.map((p) => p.url);
+  }, [picked]);
+  useEffect(() => () => urls.current.forEach((u) => URL.revokeObjectURL(u)), []);
+
+  function reset() {
+    setTrades(null);
+    setExcluded(new Set());
+    setMessage(null);
+    setSaved(null);
+  }
+
+  function addFiles(files: FileList | File[]) {
+    const images = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    const room = Math.max(MAX_IMAGES - picked.length, 0);
+    setMessage(
+      images.length > room ? { tone: "error", text: `Maksimal ${MAX_IMAGES} screenshot sekali proses.` } : null,
+    );
+    const added = images.slice(0, room).map((file) => ({ id: crypto.randomUUID(), file, url: URL.createObjectURL(file) }));
+    setPicked([...picked, ...added]);
+    setTrades(null);
+    setSaved(null);
+  }
+
+  function removeFile(id: string) {
+    setPicked((current) => {
+      const gone = current.find((p) => p.id === id);
+      if (gone) URL.revokeObjectURL(gone.url);
+      return current.filter((p) => p.id !== id);
+    });
+  }
+
+  function read() {
+    reset();
+    startReading(async () => {
+      let result;
+      if (mode === "screenshot") {
+        const form = new FormData();
+        let total = 0;
+        for (const p of picked) {
+          const image = await shrinkImage(p.file);
+          total += image.size;
+          form.append("images", image, p.file.name);
+        }
+        if (total > MAX_UPLOAD_BYTES) {
+          setMessage({ tone: "error", text: "Total ukuran screenshot terlalu besar. Kurangi jumlahnya, lalu impor sisanya di batch berikutnya." });
+          return;
+        }
+        result = await bacaScreenshot(form);
+      } else {
+        result = await bacaLaporan(report);
+      }
+      if (!result.ok) {
+        setMessage({ tone: "error", text: result.error });
+        return;
+      }
+      setTrades(result.trades);
+      const extra = [
+        result.invalid ? `${result.invalid} baris tidak lengkap dilewati.` : "",
+        result.note ?? "",
+      ].filter(Boolean);
+      if (result.trades.length === 0) {
+        setMessage({ tone: "error", text: ["Tidak ada trade tertutup yang terbaca.", ...extra].join(" ") });
+      } else if (extra.length) {
+        setMessage({ tone: "info", text: extra.join(" ") });
+      }
+    });
+  }
+
+  function save() {
+    if (!trades || !preview) return;
+    const include = preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f));
+    startSaving(async () => {
+      const result = await simpanImpor({ source: mode, trades, include });
+      if (!result.ok) {
+        setMessage({ tone: "error", text: result.error });
+        return;
+      }
+      setSaved(result);
+      setTrades(null);
+      setPicked([]);
+      setReport("");
+      setMessage(null);
+    });
+  }
+
+  const canRead = mode === "screenshot" ? picked.length > 0 : report.trim().length >= 20;
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="inline-flex w-fit rounded-lg border border-border bg-surface p-1 text-sm">
+        {(
+          [
+            ["screenshot", "Screenshot MT5 HP"],
+            ["broker_report", "Paste laporan broker"],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => {
+              setMode(value);
+              reset();
+            }}
+            className={`rounded-md px-3 py-1.5 transition ${mode === value ? "bg-surface-2 text-foreground" : "text-muted hover:text-foreground"}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {mode === "screenshot" ? (
+        <Dropzone picked={picked} onAdd={addFiles} onRemove={removeFile} disabled={reading} />
+      ) : (
+        <textarea
+          value={report}
+          onChange={(e) => setReport(e.target.value)}
+          rows={10}
+          placeholder="Paste isi email laporan harian / statement MT5 dari broker di sini…"
+          className="input min-h-48 font-mono text-sm"
+        />
+      )}
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" onClick={read} disabled={!canRead || reading || saving} className="btn-primary">
+          {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
+          {reading ? "AI sedang membaca…" : "Baca dengan AI"}
+        </button>
+        {mode === "screenshot" && picked.length > 0 && !reading && (
+          <span className="text-sm text-muted">
+            {picked.length} screenshot · trade yang muncul di beberapa screenshot hanya disimpan sekali
+          </span>
+        )}
+      </div>
+
+      {message && (
+        <p
+          role={message.tone === "error" ? "alert" : "status"}
+          className={`rounded-lg border px-3 py-2 text-sm ${message.tone === "error" ? "border-loss/30 bg-loss/10 text-loss" : "border-accent/30 bg-accent/10 text-accent"}`}
+        >
+          {message.text}
+        </p>
+      )}
+
+      {saved && (
+        <div role="status" className="card flex flex-wrap items-center justify-between gap-3 border-profit/30 p-4">
+          <p className="text-sm">
+            <span className="font-semibold text-profit">{saved.inserted} trade tersimpan.</span>
+            {saved.duplicates > 0 && <span className="text-muted"> {saved.duplicates} sudah ada sebelumnya, dilewati.</span>}
+          </p>
+          <Link href="/" className="btn-ghost text-sm">
+            Lihat dashboard
+          </Link>
+        </div>
+      )}
+
+      {preview && preview.rows.length > 0 && (
+        <section className="card overflow-hidden">
+          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
+            <div>
+              <h2 className="font-semibold">Cek dulu sebelum disimpan</h2>
+              <p className="text-sm text-muted">Hapus centang untuk trade yang salah baca.</p>
+            </div>
+            <button type="button" onClick={save} disabled={saving || selectedCount === 0} className="btn-primary">
+              {saving && <Loader2 className="size-4 animate-spin" />}
+              Simpan {selectedCount} trade
+            </button>
+          </header>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-sm">
+              <thead className="text-left text-xs uppercase tracking-wide text-muted">
+                <tr className="border-b border-border">
+                  <th className="w-10 px-4 py-2" />
+                  <th className="px-2 py-2 font-medium">Tutup</th>
+                  <th className="px-2 py-2 font-medium">Simbol</th>
+                  <th className="px-2 py-2 font-medium">Arah</th>
+                  <th className="px-2 py-2 text-right font-medium">Lot</th>
+                  <th className="px-2 py-2 text-right font-medium">Entry → Exit</th>
+                  <th className="px-4 py-2 text-right font-medium">P&amp;L net</th>
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.map((row) => {
+                  const key = row.import_fingerprint!;
+                  const on = !excluded.has(key);
+                  return (
+                    <tr key={key} className={`border-b border-border/60 last:border-0 ${on ? "" : "opacity-40"}`}>
+                      <td className="px-4 py-2">
+                        <input
+                          type="checkbox"
+                          checked={on}
+                          aria-label={`Simpan ${row.symbol} ${formatDateTime(row.closed_at)}`}
+                          onChange={() =>
+                            setExcluded((s) => {
+                              const next = new Set(s);
+                              if (next.has(key)) next.delete(key);
+                              else next.add(key);
+                              return next;
+                            })
+                          }
+                          className="size-4 accent-[var(--profit)]"
+                        />
+                      </td>
+                      <td className="px-2 py-2 text-muted">{formatDateTime(row.closed_at)}</td>
+                      <td className="px-2 py-2 font-medium">{row.symbol}</td>
+                      <td className={`px-2 py-2 ${row.direction === "long" ? "text-profit" : "text-loss"}`}>
+                        {row.direction === "long" ? "Buy" : "Sell"}
+                      </td>
+                      <td className="num px-2 py-2 text-right">{formatNumber(row.quantity)}</td>
+                      <td className="num px-2 py-2 text-right text-muted">
+                        {formatNumber(row.entry_price, 5)} → {formatNumber(row.exit_price, 5)}
+                      </td>
+                      <td className={`num px-4 py-2 text-right font-medium ${pnlColor(row.pnl)}`}>
+                        {formatSigned(row.pnl)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {preview.rejected.length > 0 && (
+            <p className="border-t border-border px-4 py-3 text-sm text-warn">
+              {preview.rejected.length} trade tidak bisa dipakai:{" "}
+              {preview.rejected.map((r) => `${r.trade.symbol} (${r.reason})`).join(", ")}
+            </p>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Dropzone({
+  picked,
+  onAdd,
+  onRemove,
+  disabled,
+}: {
+  picked: Picked[];
+  onAdd: (files: FileList | File[]) => void;
+  onRemove: (id: string) => void;
+  disabled: boolean;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [over, setOver] = useState(false);
+
+  // Paste screenshots straight from the clipboard.
+  useEffect(() => {
+    function onPaste(e: ClipboardEvent) {
+      const files = Array.from(e.clipboardData?.files ?? []);
+      if (files.length) onAdd(files);
+    }
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [onAdd]);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => input.current?.click()}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setOver(false);
+          onAdd(e.dataTransfer.files);
+        }}
+        className={`flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-6 py-10 text-center transition ${over ? "border-profit bg-profit/5" : "border-border hover:border-muted"}`}
+      >
+        <ImagePlus className="size-8 text-muted" />
+        <span className="font-medium">Tarik screenshot History MT5 ke sini, atau klik untuk pilih</span>
+        <span className="text-sm text-muted">Bisa banyak sekaligus (maks {MAX_IMAGES}). Bisa juga paste dengan Ctrl/⌘+V.</span>
+      </button>
+      <input
+        ref={input}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files) onAdd(e.target.files);
+          e.target.value = "";
+        }}
+      />
+
+      {picked.length > 0 && (
+        <ul className="flex flex-wrap gap-3">
+          {picked.map((p) => (
+            <li key={p.id} className="group relative">
+              {/* eslint-disable-next-line @next/next/no-img-element -- local blob preview */}
+              <img src={p.url} alt={p.file.name} className="h-32 w-20 rounded-lg border border-border object-cover object-top" />
+              <button
+                type="button"
+                onClick={() => onRemove(p.id)}
+                aria-label={`Hapus ${p.file.name}`}
+                className="absolute -right-2 -top-2 rounded-full border border-border bg-surface p-1 text-muted hover:text-loss"
+              >
+                <X className="size-3.5" />
+              </button>
+            </li>
+          ))}
+          <li>
+            <button
+              type="button"
+              onClick={() => picked.forEach((p) => onRemove(p.id))}
+              className="flex h-32 w-20 flex-col items-center justify-center gap-1 rounded-lg border border-border text-xs text-muted hover:text-loss"
+            >
+              <Trash2 className="size-4" />
+              Hapus semua
+            </button>
+          </li>
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Resize to at most 1600px on the long side and re-encode as JPEG, so uploads
+ * stay small (a phone screenshot ends up around 150–300 KB, still readable for the AI).
+ */
+async function shrinkImage(file: File): Promise<Blob> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    return blob && blob.size < file.size ? blob : file;
+  } catch {
+    return file;
+  }
+}
