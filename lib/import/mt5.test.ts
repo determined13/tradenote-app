@@ -35,6 +35,7 @@ describe("inferMarket", () => {
     ["XAUUSDm", "commodities"],
     ["EURUSD.pro", "forex"],
     ["BTCUSD", "crypto"],
+    ["#XMRUSD", "crypto"],
     ["US30", "indices"],
     ["NAS100", "indices"],
     ["AAPL", "other"],

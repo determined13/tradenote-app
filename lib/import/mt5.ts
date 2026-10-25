@@ -51,9 +51,10 @@ export function parseMt5Time(value: string | null): string | null {
 }
 
 export function inferMarket(symbol: string): TradeMarket {
-  const s = symbol.toUpperCase();
+  // Brokers prefix some symbols, for example "#XMRUSD" for crypto CFDs.
+  const s = symbol.toUpperCase().replace(/^[^A-Z0-9]+/, "");
   if (/^(XAU|XAG|XPT|XPD|GOLD|SILVER|USOIL|UKOIL|WTI|BRENT|XNG|NGAS)/.test(s)) return "commodities";
-  if (/(BTC|ETH|SOL|XRP|LTC|DOGE|ADA|BNB|USDT)/.test(s)) return "crypto";
+  if (/(BTC|ETH|SOL|XRP|LTC|DOGE|ADA|BNB|USDT|XMR|BCH|DOT|LINK|AVAX|MATIC|POL|TRX|SHIB|TON|XLM|ATOM|NEAR|UNI|ETC|DASH|ZEC)/.test(s)) return "crypto";
   if (/(US30|US100|US500|NAS|SPX|DJ|DOW|GER|DE40|DAX|UK100|FTSE|JP225|NIKKEI|HK50|AUS200|STOXX)/.test(s)) return "indices";
   if (/^[A-Z]{6}/.test(s)) return "forex";
   return "other";

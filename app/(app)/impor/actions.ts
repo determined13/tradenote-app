@@ -12,9 +12,15 @@ export type ReadResult = ({ ok: true } & ExtractResult) | { ok: false; error: st
 
 const AI_ERROR = "AI gagal membaca data. Coba lagi, atau kirim screenshot yang lebih jelas.";
 const QUOTA_ERROR = "Kuota AI untuk hari ini sudah habis. Coba lagi nanti, atau hubungi admin.";
+const CONFIG_ERROR = "Layanan AI belum dikonfigurasi di server (GEMINI_API_KEY). Hubungi admin.";
+const BUSY_ERROR = "Server AI sedang sibuk. Tunggu sebentar lalu coba lagi.";
 
 function aiError(error: unknown) {
-  return error instanceof GeminiQuotaError ? QUOTA_ERROR : AI_ERROR;
+  if (error instanceof GeminiQuotaError) return QUOTA_ERROR;
+  const message = String((error as Error)?.message ?? "");
+  if (/GEMINI_API_KEY|API key not valid|API_KEY_INVALID/i.test(message)) return CONFIG_ERROR;
+  if (/high demand|overloaded|503|abort|timeout/i.test(message)) return BUSY_ERROR;
+  return AI_ERROR;
 }
 
 export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
