@@ -38,12 +38,12 @@ export function EmotionInsight({ summary, currency }: { summary: EmotionSummary[
 
       <ul className="flex flex-col gap-2 border-t border-border pt-4 text-sm">
         {summary.map((s) => (
-          <li key={s.emotion} className="flex items-center justify-between gap-3">
-            <span className="flex items-center gap-2">
+          <li key={s.emotion} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <span className="flex items-center gap-2 whitespace-nowrap">
               <EmotionBadge emotion={s.emotion} />
               <span className="text-muted">{s.count} trade</span>
             </span>
-            <span className={`num ${s.netPnl > 0 ? "text-profit" : s.netPnl < 0 ? "text-loss" : "text-muted"}`}>
+            <span className={`num ml-auto whitespace-nowrap ${s.netPnl > 0 ? "text-profit" : s.netPnl < 0 ? "text-loss" : "text-muted"}`}>
               {formatMoney(s.netPnl, currency, { sign: true })}
             </span>
           </li>

@@ -75,16 +75,16 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
 
       <AccountSwitcher accounts={accounts} currentId={account.id} basePath="/" />
 
-      <section className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
+      <section className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 md:grid-cols-3">
         {cards.map((c) => (
           <div key={c.label} className="card flex flex-col gap-1 p-4">
             <span className="text-xs text-muted">{c.label}</span>
             <span
-              className={`num truncate text-lg font-semibold sm:text-xl ${c.tone == null || c.tone === 0 ? "" : c.tone > 0 ? "text-profit" : "text-loss"}`}
+              className={`num break-words text-lg font-semibold leading-snug sm:text-xl ${c.tone == null || c.tone === 0 ? "" : c.tone > 0 ? "text-profit" : "text-loss"}`}
             >
               {c.value}
             </span>
-            {c.hint && <span className="truncate text-xs text-muted">{c.hint}</span>}
+            {c.hint && <span className="text-xs text-muted">{c.hint}</span>}
           </div>
         ))}
       </section>
@@ -124,7 +124,7 @@ function DashboardSkeleton() {
   return (
     <div className="flex animate-pulse flex-col gap-6" aria-busy="true" aria-label="Memuat dashboard">
       <div className="h-8 w-48 rounded bg-surface-2" />
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 md:grid-cols-3">
         {Array.from({ length: 6 }, (_, i) => (
           <div key={i} className="card h-24" />
         ))}
