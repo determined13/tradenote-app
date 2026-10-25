@@ -4,6 +4,7 @@ import { ImagePlus, Loader2, ScanText, Trash2, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/format";
+import type { AccountRef, AccountSuggestion, NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_IMAGES, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
 import { bacaLaporan, bacaScreenshot, simpanImpor, type SaveResult } from "./actions";
@@ -19,6 +20,11 @@ export function ImportClient() {
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ tone: "error" | "info"; text: string } | null>(null);
   const [saved, setSaved] = useState<Extract<SaveResult, { ok: true }> | null>(null);
+  // Which account the import goes to: an account id, or "new" with a draft.
+  const [accounts, setAccounts] = useState<AccountRef[]>([]);
+  const [suggestion, setSuggestion] = useState<AccountSuggestion | null>(null);
+  const [accountChoice, setAccountChoice] = useState<string>("new");
+  const [draft, setDraft] = useState<NewAccountDraft>({ name: "Akun utama", number: null, broker: null, currency: "USD" });
   const [reading, startReading] = useTransition();
   const [saving, startSaving] = useTransition();
 
@@ -84,6 +90,15 @@ export function ImportClient() {
         return;
       }
       setTrades(result.trades);
+      setAccounts(result.accounts);
+      setSuggestion(result.account);
+      if (result.account.kind === "existing") {
+        setAccountChoice(result.account.accountId);
+      } else {
+        const { name, number, broker, currency } = result.account;
+        setAccountChoice("new");
+        setDraft({ name, number, broker, currency });
+      }
       const extra = [
         result.invalid ? `${result.invalid} baris tidak lengkap dilewati.` : "",
         result.note ?? "",
@@ -100,7 +115,8 @@ export function ImportClient() {
     if (!trades || !preview) return;
     const include = preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f));
     startSaving(async () => {
-      const result = await simpanImpor({ source: mode, trades, include });
+      const account = accountChoice === "new" ? { new: draft } : { id: accountChoice };
+      const result = await simpanImpor({ source: mode, trades, include, account });
       if (!result.ok) {
         setMessage({ tone: "error", text: result.error });
         return;
@@ -177,7 +193,7 @@ export function ImportClient() {
             <span className="font-semibold text-profit">{saved.inserted} trade tersimpan.</span>
             {saved.duplicates > 0 && <span className="text-muted"> {saved.duplicates} sudah ada sebelumnya, dilewati.</span>}
           </p>
-          <Link href="/" className="btn-ghost text-sm">
+          <Link href={`/?akun=${saved.accountId}`} className="btn-ghost text-sm">
             Lihat dashboard
           </Link>
         </div>
@@ -195,6 +211,14 @@ export function ImportClient() {
               Simpan {selectedCount} trade
             </button>
           </header>
+          <AccountPicker
+            accounts={accounts}
+            suggestion={suggestion}
+            choice={accountChoice}
+            onChoice={setAccountChoice}
+            draft={draft}
+            onDraft={setDraft}
+          />
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead className="text-left text-xs uppercase tracking-wide text-muted">
@@ -255,6 +279,77 @@ export function ImportClient() {
             </p>
           )}
         </section>
+      )}
+    </div>
+  );
+}
+
+const CURRENCY_OPTIONS = [
+  ["USD", "USD (standar)"],
+  ["USC", "USC (cent)"],
+  ["IDR", "IDR (Rupiah)"],
+] as const;
+
+/** Where the import is saved: an existing account, or a new one. */
+function AccountPicker({
+  accounts,
+  suggestion,
+  choice,
+  onChoice,
+  draft,
+  onDraft,
+}: {
+  accounts: AccountRef[];
+  suggestion: AccountSuggestion | null;
+  choice: string;
+  onChoice: (choice: string) => void;
+  draft: NewAccountDraft;
+  onDraft: (draft: NewAccountDraft) => void;
+}) {
+  const suggestedId = suggestion?.kind === "existing" ? suggestion.accountId : "new";
+  return (
+    <div className="flex flex-col gap-3 border-b border-border bg-surface-2/40 px-4 py-3 text-sm">
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex min-w-56 flex-1 flex-col gap-1">
+          <span className="text-xs text-muted">Simpan ke akun</span>
+          <select value={choice} onChange={(e) => onChoice(e.target.value)} className="input">
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} · {a.currency}
+                {a.account_number ? ` · ${a.account_number}` : ""}
+              </option>
+            ))}
+            <option value="new">+ Akun baru{choice === "new" ? `: ${draft.name}` : ""}</option>
+          </select>
+        </label>
+        {choice === "new" && (
+          <>
+            <label className="flex min-w-48 flex-1 flex-col gap-1">
+              <span className="text-xs text-muted">Nama akun</span>
+              <input value={draft.name} maxLength={60} onChange={(e) => onDraft({ ...draft, name: e.target.value })} className="input" />
+            </label>
+            <label className="flex w-40 flex-col gap-1">
+              <span className="text-xs text-muted">Mata uang</span>
+              <select
+                value={draft.currency}
+                onChange={(e) => onDraft({ ...draft, currency: e.target.value as NewAccountDraft["currency"] })}
+                className="input"
+              >
+                {CURRENCY_OPTIONS.map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </>
+        )}
+      </div>
+      {suggestion && (
+        <p className="text-xs text-muted">
+          {choice === suggestedId ? "Dipilih otomatis: " : "Saran otomatis: "}
+          {suggestion.reason}
+        </p>
       )}
     </div>
   );

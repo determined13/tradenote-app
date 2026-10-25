@@ -3,6 +3,7 @@ import "server-only";
 import { SchemaType, type ResponseSchema } from "@google/generative-ai";
 import { z } from "zod";
 import { generateJSON, type GeminiImage } from "@/lib/gemini";
+import { toAccountCurrency, type DetectedAccount } from "./accounts";
 import { extractedTradeSchema, type ExtractedTrade } from "./mt5";
 
 const nullableNumber = { type: SchemaType.NUMBER, nullable: true } as const;
@@ -33,6 +34,14 @@ const responseSchema: ResponseSchema = {
         required: ["symbol", "side", "volume", "open_price", "close_price", "profit", "close_time"],
       },
     },
+    account_number: {
+      ...nullableString,
+      description: "The MT5 account/login number, only if clearly shown. Otherwise null.",
+    },
+    account_currency: {
+      ...nullableString,
+      description: "Account currency code (USD, USC or IDR), only if clearly shown. Otherwise null.",
+    },
     note: {
       ...nullableString,
       description: "Short note in Indonesian if some input is not a trade history or is unreadable.",
@@ -54,6 +63,8 @@ Rules:
 - ticket is the position or deal ID (for example "#51234567" → "51234567"), or null.
 - stop_loss / take_profit: the S/L and T/P values if shown, else null.
 - Use null for anything not visible. Never guess.
+- account_number / account_currency: fill only when the input clearly shows them (for example
+  "A/C No: 12345", "Currency: USC", or a currency code next to the balance). Never guess.
 - If nothing usable is found, return an empty trades list and explain briefly in note.`;
 
 const SCREENSHOT_PROMPT = `These are screenshots of the MetaTrader 5 mobile app, History tab (Positions or Deals).
@@ -76,6 +87,8 @@ Report:
 const resultSchema = z.object({
   trades: z.array(z.unknown()).default([]),
   note: z.string().nullable().optional(),
+  account_number: z.union([z.string(), z.number()]).nullable().optional(),
+  account_currency: z.string().nullable().optional(),
 });
 
 export type ExtractResult = {
@@ -83,11 +96,15 @@ export type ExtractResult = {
   /** Entries Gemini returned that failed validation. */
   invalid: number;
   note: string | null;
+  /** Account details the input shows, if any. */
+  detected: DetectedAccount;
 };
+
+const NO_ACCOUNT: DetectedAccount = { number: null, currency: null, broker: null };
 
 function validate(raw: unknown): ExtractResult {
   const parsed = resultSchema.safeParse(raw);
-  if (!parsed.success) return { trades: [], invalid: 0, note: "Hasil AI tidak bisa dibaca." };
+  if (!parsed.success) return { trades: [], invalid: 0, note: "Hasil AI tidak bisa dibaca.", detected: NO_ACCOUNT };
 
   const trades: ExtractedTrade[] = [];
   let invalid = 0;
@@ -96,7 +113,9 @@ function validate(raw: unknown): ExtractResult {
     if (trade.success) trades.push(trade.data);
     else invalid++;
   }
-  return { trades, invalid, note: parsed.data.note ?? null };
+  const number = String(parsed.data.account_number ?? "").match(/\d{4,}/)?.[0] ?? null;
+  const detected = { number, currency: toAccountCurrency(parsed.data.account_currency), broker: null };
+  return { trades, invalid, note: parsed.data.note ?? null, detected };
 }
 
 export async function extractFromScreenshots(images: GeminiImage[]): Promise<ExtractResult> {

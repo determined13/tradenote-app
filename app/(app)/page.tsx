@@ -6,7 +6,8 @@ import { EquityChart } from "@/components/equity-chart";
 import { PnlCalendar } from "@/components/pnl-calendar";
 import { labelEmotions, summarizeEmotions } from "@/lib/analytics/psychology";
 import { computeKpis, dailyPnl, equityCurve } from "@/lib/analytics/stats";
-import { getSettings, getTrades } from "@/lib/data";
+import { AccountSwitcher } from "@/components/account-switcher";
+import { getSelectedAccount } from "@/lib/data";
 import { dayKey, formatMoney, formatNumber, formatPercent } from "@/lib/format";
 
 export default function DashboardPage({ searchParams }: PageProps<"/">) {
@@ -18,16 +19,25 @@ export default function DashboardPage({ searchParams }: PageProps<"/">) {
 }
 
 async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">) {
-  const [{ bulan }, trades, settings] = await Promise.all([searchParams, getTrades(), getSettings()]);
-  const currency = settings.account_currency;
+  const { bulan, akun } = await searchParams;
+  const { accounts, account, trades } = await getSelectedAccount(akun);
+  if (!account) return <EmptyState />;
+  const currency = account.currency;
   const today = dayKey(new Date());
   const month = typeof bulan === "string" && /^\d{4}-\d{2}$/.test(bulan) ? bulan : today.slice(0, 7);
 
   const closed = trades.filter((t) => t.status === "closed");
-  if (closed.length === 0) return <EmptyState />;
+  if (closed.length === 0) {
+    return (
+      <div className="flex flex-col gap-6">
+        <AccountSwitcher accounts={accounts} currentId={account.id} basePath="/" />
+        <EmptyState />
+      </div>
+    );
+  }
 
-  const start = settings.starting_balance ?? 0;
-  const kpis = computeKpis(closed, settings.starting_balance);
+  const start = account.starting_balance ?? 0;
+  const kpis = computeKpis(closed, account.starting_balance);
   const curve = equityCurve(closed, start);
   const emotions = summarizeEmotions(labelEmotions(closed));
   const days = dailyPnl(closed, dayKey);
@@ -42,7 +52,7 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
       label: "Max drawdown",
       value: formatMoney(-kpis.maxDrawdown, currency),
       tone: kpis.maxDrawdown ? -1 : 0,
-      hint: kpis.maxDrawdownPct != null ? `${formatPercent(kpis.maxDrawdownPct)} dari puncak` : "Isi saldo awal untuk persentase",
+      hint: kpis.maxDrawdownPct != null ? `${formatPercent(kpis.maxDrawdownPct)} dari puncak` : "Isi saldo awal akun untuk persentase",
     },
     {
       label: "Rata-rata win / loss",
@@ -62,6 +72,8 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
           <Upload className="size-4" /> Impor trade
         </Link>
       </header>
+
+      <AccountSwitcher accounts={accounts} currentId={account.id} basePath="/" />
 
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
         {cards.map((c) => (
@@ -87,7 +99,7 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
 
       <section className="card p-5">
         <h2 className="mb-4 font-semibold">Kalender P&amp;L</h2>
-        <PnlCalendar month={month} days={days} today={today} currency={currency} />
+        <PnlCalendar month={month} days={days} today={today} currency={currency} accountId={account.id} />
       </section>
     </div>
   );

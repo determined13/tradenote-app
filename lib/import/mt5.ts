@@ -33,8 +33,11 @@ export const extractedTradeSchema = z.object({
 });
 export type ExtractedTrade = z.infer<typeof extractedTradeSchema>;
 
+/** A trade ready to save, before it is assigned to a trading account. */
+export type ImportRow = Omit<NewTrade, "account_id">;
+
 export type ImportResult = {
-  rows: NewTrade[];
+  rows: ImportRow[];
   /** Trades that could not be used, with the reason in Indonesian. */
   rejected: { trade: ExtractedTrade; reason: string }[];
 };
@@ -71,7 +74,7 @@ export function importFingerprint(t: ExtractedTrade, closedAt: string): string {
 }
 
 export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): ImportResult {
-  const rows: NewTrade[] = [];
+  const rows: ImportRow[] = [];
   const rejected: ImportResult["rejected"] = [];
   const seen = new Set<string>();
 

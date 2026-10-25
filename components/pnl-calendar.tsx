@@ -17,7 +17,9 @@ export function PnlCalendar({
   days,
   today,
   currency,
+  accountId,
 }: {
+  accountId: string;
   /** "YYYY-MM" */
   month: string;
   days: Map<string, { pnl: number; trades: number }>;
@@ -42,11 +44,11 @@ export function PnlCalendar({
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1">
-          <Link href={`/?bulan=${shiftMonth(month, -1)}`} className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-foreground" aria-label="Bulan sebelumnya">
+          <Link href={`/?bulan=${shiftMonth(month, -1)}&akun=${accountId}`} className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-foreground" aria-label="Bulan sebelumnya">
             <ChevronLeft className="size-4" />
           </Link>
           <h3 className="min-w-36 text-center font-semibold capitalize">{title}</h3>
-          <Link href={`/?bulan=${shiftMonth(month, 1)}`} className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-foreground" aria-label="Bulan berikutnya">
+          <Link href={`/?bulan=${shiftMonth(month, 1)}&akun=${accountId}`} className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-foreground" aria-label="Bulan berikutnya">
             <ChevronRight className="size-4" />
           </Link>
         </div>

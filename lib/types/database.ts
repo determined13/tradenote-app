@@ -51,6 +51,7 @@ export type Database = {
           ticket: string | null;
           swap: number;
           import_fingerprint: string | null;
+          account_id: string;
           created_at: string;
           updated_at: string;
         };
@@ -81,6 +82,8 @@ export type Database = {
           ticket?: string | null;
           swap?: number;
           import_fingerprint?: string | null;
+          /** The trading account this trade belongs to. */
+          account_id: string;
           created_at?: string;
           updated_at?: string;
         };
@@ -110,6 +113,7 @@ export type Database = {
           ticket?: string | null;
           swap?: number;
           import_fingerprint?: string | null;
+          account_id?: string;
           created_at?: string;
           updated_at?: string;
         };
@@ -199,6 +203,42 @@ export type Database = {
         };
         Relationships: [];
       };
+      trading_accounts: {
+        Row: {
+          id: string;
+          user_id: string;
+          name: string;
+          broker: string | null;
+          account_number: string | null;
+          currency: AccountCurrency;
+          starting_balance: number | null;
+          max_daily_loss: number | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          user_id?: string;
+          name: string;
+          broker?: string | null;
+          account_number?: string | null;
+          currency?: AccountCurrency;
+          starting_balance?: number | null;
+          max_daily_loss?: number | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          user_id?: string;
+          name?: string;
+          broker?: string | null;
+          account_number?: string | null;
+          currency?: AccountCurrency;
+          starting_balance?: number | null;
+          max_daily_loss?: number | null;
+          created_at?: string;
+        };
+        Relationships: [];
+      };
       trader_settings: {
         Row: {
           user_id: string;
@@ -236,6 +276,7 @@ export type Database = {
     Views: { [_ in never]: never };
     Functions: {
       has_active_license: { Args: never; Returns: boolean };
+      owns_trading_account: { Args: { account: string }; Returns: boolean };
     };
     Enums: { [_ in never]: never };
     CompositeTypes: { [_ in never]: never };

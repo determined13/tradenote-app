@@ -18,7 +18,24 @@ export type StatementResult = {
   unmatched: number;
   /** Account currency printed in the report header, e.g. "USC". */
   currency: string | null;
+  /** Account number from the header ("A/C No: 223021903" or "Account: 223021903"). */
+  accountNumber: string | null;
+  /** Broker name from the header, e.g. "HF Markets". */
+  broker: string | null;
 };
+
+function readHeader(text: string, lines: string[]) {
+  const currency =
+    text.match(/Currency:\s*([A-Z]{3})\b/)?.[1] ?? text.match(/Account:\s*\d+\s*\(\s*([A-Z]{3})\b/)?.[1] ?? null;
+  const accountNumber = text.match(/(?:A\/C No|Account(?: No)?|Login)[.:]?\s*:?\s*(\d{4,})/i)?.[1] ?? null;
+  const company = text.match(/Company:\s*([^\t\n]+)/)?.[1];
+  const firstLine = lines.find((l) => l.trim())?.trim() ?? "";
+  const brokerRaw = company ?? (/(Ltd|Limited|Markets|LLC|Inc|Group|Capital|FX)\b/i.test(firstLine) && !firstLine.includes("\t") ? firstLine : null);
+  const broker = brokerRaw
+    ? brokerRaw.replace(/\(.*?\)/g, "").replace(/\b(Ltd|Limited|LLC|Inc|Pty|Group)\b\.?/gi, "").replace(/\s+/g, " ").trim() || null
+    : null;
+  return { currency, accountNumber, broker };
+}
 
 type Side = "buy" | "sell";
 
@@ -223,7 +240,7 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
 
 export function parseStatement(text: string): StatementResult | null {
   const lines = text.replace(/\r/g, "").split("\n");
-  const currency = text.match(/Currency:\s*([A-Z]{3})/)?.[1] ?? null;
+  const header = readHeader(text, lines);
 
   const positionsHeader = findHeader(
     lines,
@@ -231,7 +248,7 @@ export function parseStatement(text: string): StatementResult | null {
   );
   if (positionsHeader >= 0) {
     const trades = parsePositions(lines, positionsHeader);
-    if (trades.length) return { format: "positions", trades, unmatched: 0, currency };
+    if (trades.length) return { format: "positions", trades, unmatched: 0, ...header };
   }
 
   const dealsHeader = findHeader(
@@ -240,7 +257,7 @@ export function parseStatement(text: string): StatementResult | null {
   );
   if (dealsHeader >= 0) {
     const { trades, unmatched } = parseDeals(lines, dealsHeader);
-    if (trades.length || unmatched) return { format: "deals", trades, unmatched, currency };
+    if (trades.length || unmatched) return { format: "deals", trades, unmatched, ...header };
   }
 
   return null;

@@ -35,3 +35,6 @@ export const TRADE_MARKETS = [
 export const TRADE_DIRECTIONS = ["long", "short"] as const satisfies readonly TradeDirection[];
 
 export const TRADE_STATUSES = ["open", "closed", "cancelled"] as const satisfies readonly TradeStatus[];
+
+/** One MT5 account (its own journal, currency and balance). */
+export type TradingAccount = Tables<"trading_accounts">;

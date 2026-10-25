@@ -5,12 +5,35 @@ import { z } from "zod";
 import { requireUser } from "@/lib/auth";
 import { GeminiQuotaError } from "@/lib/gemini";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
-import { getSettings } from "@/lib/data";
+import { getAccounts, getTrades } from "@/lib/data";
+import { suggestAccount, toAccountCurrency, type AccountRef, type AccountSuggestion } from "@/lib/import/accounts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
 import { parseStatement } from "@/lib/import/statement";
 
-export type ReadResult = ({ ok: true } & ExtractResult) | { ok: false; error: string };
+export type ReadResult =
+  | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[] } & Omit<ExtractResult, "detected">)
+  | { ok: false; error: string };
+
+/** Adds the suggested account to a successful read. */
+async function withAccount(result: ExtractResult): Promise<ReadResult> {
+  const [accounts, trades] = await Promise.all([getAccounts(), getTrades()]);
+  const symbolsByAccount = new Map<string, Set<string>>();
+  for (const t of trades) {
+    if (!symbolsByAccount.has(t.account_id)) symbolsByAccount.set(t.account_id, new Set());
+    symbolsByAccount.get(t.account_id)!.add(t.symbol);
+  }
+  const latest = trades.reduce<(typeof trades)[number] | null>((last, t) => (!last || t.created_at > last.created_at ? t : last), null);
+  const refs = accounts.map(({ id, name, currency, account_number }) => ({ id, name, currency, account_number }));
+  const account = suggestAccount({
+    accounts: refs,
+    detected: result.detected,
+    symbols: result.trades.map((t) => t.symbol),
+    symbolsByAccount,
+    lastUsedAccountId: latest?.account_id ?? null,
+  });
+  return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts: refs };
+}
 
 const AI_ERROR = "AI gagal membaca data. Coba lagi, atau kirim screenshot yang lebih jelas.";
 const QUOTA_ERROR = "Kuota AI untuk hari ini sudah habis. Coba lagi nanti, atau hubungi admin.";
@@ -43,7 +66,7 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
         base64: Buffer.from(await file.arrayBuffer()).toString("base64"),
       })),
     );
-    return { ok: true, ...(await extractFromScreenshots(images)) };
+    return await withAccount(await extractFromScreenshots(images));
   } catch (error) {
     console.error("Screenshot extraction failed", error);
     return { ok: false, error: aiError(error) };
@@ -64,22 +87,22 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
       const parsed = extractedTradeSchema.safeParse(t);
       return parsed.success ? [parsed.data] : [];
     });
-    const settings = await getSettings();
-    const notes = [];
-    if (statement.unmatched) {
-      notes.push(`${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`);
-    }
-    if (statement.currency && statement.currency !== settings.account_currency) {
-      notes.push(`Laporan ini dalam ${statement.currency}, sedangkan Pengaturan memakai ${settings.account_currency}.`);
-    }
-    return { ok: true, trades, invalid: statement.trades.length - trades.length, note: notes.join(" ") || null };
+    const note = statement.unmatched
+      ? `${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`
+      : null;
+    return withAccount({
+      trades,
+      invalid: statement.trades.length - trades.length,
+      note,
+      detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
+    });
   }
 
   if (report.length > MAX_REPORT_CHARS) {
     return { ok: false, error: "Format laporan tidak dikenali dan terlalu panjang untuk AI. Pecah jadi beberapa bagian." };
   }
   try {
-    return { ok: true, ...(await extractFromReport(report)) };
+    return await withAccount(await extractFromReport(report));
   } catch (error) {
     console.error("Report extraction failed", error);
     return { ok: false, error: aiError(error) };
@@ -91,10 +114,22 @@ const saveInput = z.object({
   trades: z.array(extractedTradeSchema).max(2000),
   /** Fingerprints of the rows the user kept in the preview. */
   include: z.array(z.string()).max(2000),
+  /** An existing account, or a new one to create. */
+  account: z.union([
+    z.object({ id: z.uuid() }),
+    z.object({
+      new: z.object({
+        name: z.string().trim().min(1).max(60),
+        number: z.string().trim().regex(/^\d{3,20}$/).nullable(),
+        broker: z.string().trim().max(60).nullable(),
+        currency: z.enum(["USD", "USC", "IDR"]),
+      }),
+    }),
+  ]),
 });
 
 export type SaveResult =
-  | { ok: true; inserted: number; duplicates: number }
+  | { ok: true; inserted: number; duplicates: number; accountId: string }
   | { ok: false; error: string };
 
 export async function simpanImpor(input: z.input<typeof saveInput>): Promise<SaveResult> {
@@ -110,9 +145,15 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
     .map((row) => ({ ...row, user_id: user.id }));
   if (rows.length === 0) return { ok: false, error: "Tidak ada trade yang dipilih." };
 
+  const accountId = await resolveAccount(supabase, parsed.data.account);
+  if (!accountId) return { ok: false, error: "Akun trading tidak ditemukan atau gagal dibuat." };
+
   const { data, error } = await supabase
     .from("trades")
-    .upsert(rows, { onConflict: "user_id,import_fingerprint", ignoreDuplicates: true })
+    .upsert(
+      rows.map((row) => ({ ...row, account_id: accountId })),
+      { onConflict: "user_id,import_fingerprint", ignoreDuplicates: true },
+    )
     .select("id");
   if (error) {
     console.error("Saving imported trades failed", error);
@@ -120,5 +161,32 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
   }
 
   revalidatePath("/", "layout");
-  return { ok: true, inserted: data.length, duplicates: rows.length - data.length };
+  return { ok: true, inserted: data.length, duplicates: rows.length - data.length, accountId };
+}
+
+type Supabase = Awaited<ReturnType<typeof requireUser>>["supabase"];
+
+/** Returns the id of the chosen account, creating a new one when asked. */
+async function resolveAccount(supabase: Supabase, choice: z.infer<typeof saveInput>["account"]): Promise<string | null> {
+  if ("id" in choice) {
+    // Row Level Security only returns the user's own accounts.
+    const { data } = await supabase.from("trading_accounts").select("id").eq("id", choice.id).maybeSingle();
+    return data?.id ?? null;
+  }
+  const draft = choice.new;
+  if (draft.number) {
+    const { data: existing } = await supabase
+      .from("trading_accounts")
+      .select("id")
+      .eq("account_number", draft.number)
+      .maybeSingle();
+    if (existing) return existing.id;
+  }
+  const { data, error } = await supabase
+    .from("trading_accounts")
+    .insert({ name: draft.name, account_number: draft.number, broker: draft.broker, currency: draft.currency })
+    .select("id")
+    .single();
+  if (error) console.error("Creating trading account failed", error);
+  return data?.id ?? null;
 }

@@ -13,6 +13,8 @@ describe("parseStatement: deals report (HF Markets)", () => {
   it("finds every closed trade and the account currency", () => {
     expect(result.format).toBe("deals");
     expect(result.currency).toBe("USC");
+    expect(result.accountNumber).toBe("100000000");
+    expect(result.broker).toBe("HF Markets");
     expect(result.trades).toHaveLength(31);
     expect(result.unmatched).toBe(0);
   });
@@ -53,6 +55,8 @@ describe("parseStatement: deals report (HF Markets)", () => {
 describe("parseStatement: other shapes", () => {
   it("reads an MT5 positions table", () => {
     const text = [
+      "Trade History Report",
+      "Name:\tTest\tAccount:\t5566778 (USD, Broker-Live, real, Hedge)\tCompany:\tExample Markets Ltd",
       "Positions",
       ["Time", "Position", "Symbol", "Type", "Volume", "Price", "S / L", "T / P", "Time", "Price", "Commission", "Swap", "Profit"].join("\t"),
       ["2026.10.22 08:15:02", "81240001", "XAUUSD", "buy", "0.03", "2661.20", "2655.00", "2675.00", "2026.10.22 10:02:48", "2668.90", "-0.21", "0.00", "23.10"].join("\t"),
@@ -60,7 +64,7 @@ describe("parseStatement: other shapes", () => {
       "Orders",
     ].join("\n");
     const result = parseStatement(text)!;
-    expect(result.format).toBe("positions");
+    expect(result).toMatchObject({ format: "positions", accountNumber: "5566778", currency: "USD", broker: "Example Markets" });
     expect(result.trades).toEqual([
       expect.objectContaining({ symbol: "XAUUSD", side: "buy", open_price: 2661.2, close_price: 2668.9, profit: 23.1, stop_loss: 2655, take_profit: 2675, ticket: "81240001" }),
       expect.objectContaining({ symbol: "EURUSD", side: "sell", close_time: "2026.10.22 11:58:40", profit: -39, take_profit: null }),

@@ -2,7 +2,7 @@ import "server-only";
 
 import { cache } from "react";
 import { requireUser } from "@/lib/auth";
-import type { Trade, TraderSettings } from "@/lib/types/trade";
+import type { Trade, TraderSettings, TradingAccount } from "@/lib/types/trade";
 
 export const DEFAULT_CHECKLIST = [
   "Sudah cek kalender berita high-impact hari ini",
@@ -29,6 +29,26 @@ export const getTrades = cache(async (): Promise<Trade[]> => {
     if (data.length < pageSize) return all;
   }
 });
+
+/** The user's trading accounts, oldest first. */
+export const getAccounts = cache(async (): Promise<TradingAccount[]> => {
+  const { supabase } = await requireUser();
+  const { data, error } = await supabase.from("trading_accounts").select("*").order("created_at", { ascending: true });
+  if (error) throw new Error(`Could not load accounts: ${error.message}`);
+  return data;
+});
+
+/**
+ * The account chosen with ?akun=<id>; otherwise the account of the most
+ * recently saved trade, else the first account. Includes that account's trades.
+ */
+export async function getSelectedAccount(akun: string | string[] | undefined) {
+  const [accounts, trades] = await Promise.all([getAccounts(), getTrades()]);
+  const requested = typeof akun === "string" ? accounts.find((a) => a.id === akun) : undefined;
+  const latest = trades.reduce<Trade | null>((last, t) => (!last || t.created_at > last.created_at ? t : last), null);
+  const account = requested ?? accounts.find((a) => a.id === latest?.account_id) ?? accounts[0] ?? null;
+  return { accounts, account, trades: account ? trades.filter((t) => t.account_id === account.id) : [] };
+}
 
 /** The user's settings, or defaults if they never saved any. */
 export const getSettings = cache(async (): Promise<TraderSettings> => {
