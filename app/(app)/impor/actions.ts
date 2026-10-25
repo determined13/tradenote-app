@@ -5,8 +5,10 @@ import { z } from "zod";
 import { requireUser } from "@/lib/auth";
 import { GeminiQuotaError } from "@/lib/gemini";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
-import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS } from "@/lib/import/limits";
+import { getSettings } from "@/lib/data";
+import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
+import { parseStatement } from "@/lib/import/statement";
 
 export type ReadResult = ({ ok: true } & ExtractResult) | { ok: false; error: string };
 
@@ -53,8 +55,29 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
 
   const report = String(text ?? "").trim();
   if (report.length < 20) return { ok: false, error: "Paste laporan broker terlebih dulu." };
-  if (report.length > MAX_REPORT_CHARS) return { ok: false, error: "Laporan terlalu panjang. Pecah jadi beberapa bagian." };
+  if (report.length > MAX_STATEMENT_CHARS) return { ok: false, error: "Laporan terlalu panjang. Pecah jadi beberapa bagian." };
 
+  // Standard MT5 / broker tables are read directly: instant, exact and free.
+  const statement = parseStatement(report);
+  if (statement) {
+    const trades = statement.trades.flatMap((t) => {
+      const parsed = extractedTradeSchema.safeParse(t);
+      return parsed.success ? [parsed.data] : [];
+    });
+    const settings = await getSettings();
+    const notes = [];
+    if (statement.unmatched) {
+      notes.push(`${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`);
+    }
+    if (statement.currency && statement.currency !== settings.account_currency) {
+      notes.push(`Laporan ini dalam ${statement.currency}, sedangkan Pengaturan memakai ${settings.account_currency}.`);
+    }
+    return { ok: true, trades, invalid: statement.trades.length - trades.length, note: notes.join(" ") || null };
+  }
+
+  if (report.length > MAX_REPORT_CHARS) {
+    return { ok: false, error: "Format laporan tidak dikenali dan terlalu panjang untuk AI. Pecah jadi beberapa bagian." };
+  }
   try {
     return { ok: true, ...(await extractFromReport(report)) };
   } catch (error) {
@@ -65,9 +88,9 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
 
 const saveInput = z.object({
   source: z.enum(["screenshot", "broker_report"]),
-  trades: z.array(extractedTradeSchema).max(500),
+  trades: z.array(extractedTradeSchema).max(2000),
   /** Fingerprints of the rows the user kept in the preview. */
-  include: z.array(z.string()).max(500),
+  include: z.array(z.string()).max(2000),
 });
 
 export type SaveResult =

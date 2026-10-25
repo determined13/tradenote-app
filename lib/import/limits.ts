@@ -6,4 +6,7 @@ export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
  * next.config.ts allows 4 MB for Server Actions; this leaves room for form overhead.
  */
 export const MAX_UPLOAD_BYTES = 3.8 * 1024 * 1024;
+/** Pasted text sent to AI (slow for long reports). */
 export const MAX_REPORT_CHARS = 60_000;
+/** Pasted statement tables read without AI (a month of trades fits easily). */
+export const MAX_STATEMENT_CHARS = 400_000;
