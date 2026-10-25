@@ -4,14 +4,23 @@ import { FileSpreadsheet, ImagePlus, Loader2, ScanText, Trash2, X } from "lucide
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/format";
-import type { AccountRef, AccountSuggestion, NewAccountDraft } from "@/lib/import/accounts";
-import { MAX_IMAGES, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
-import { csvToRows, decodeText, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
-import { toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
-import { bacaLaporan, bacaScreenshot, simpanImpor, type SaveResult } from "./actions";
+import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
+import { MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
+import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
+import { parseStatement } from "@/lib/import/statement";
+import { extractedTradeSchema, toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
+import { bacaLaporan, bacaScreenshot, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
 
 type Mode = "screenshot" | "broker_report";
 type Picked = { id: string; file: File; url: string };
+
+const dayFormat = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Jakarta" });
+const formatDay = (iso: string | undefined) => (iso ? dayFormat.format(new Date(iso)) : "–");
+
+/** Trades sent to the server per save request (keeps each request small). */
+const SAVE_BATCH = 1000;
+/** Rows shown in the preview table; the rest are saved too. */
+const PREVIEW_LIMIT = 300;
 
 export function ImportClient() {
   const [mode, setMode] = useState<Mode>("screenshot");
@@ -29,9 +38,21 @@ export function ImportClient() {
   const [draft, setDraft] = useState<NewAccountDraft>({ name: "Akun utama", number: null, broker: null, currency: "USD" });
   const [reading, startReading] = useTransition();
   const [saving, startSaving] = useTransition();
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
 
   const preview = useMemo(() => (trades ? toTradeRows(trades, mode) : null), [trades, mode]);
   const selectedCount = preview ? preview.rows.filter((r) => !excluded.has(r.import_fingerprint!)).length : 0;
+  const summary = useMemo(() => {
+    if (!preview?.rows.length) return null;
+    const kept = preview.rows.filter((r) => !excluded.has(r.import_fingerprint!));
+    const times = kept.map((r) => r.closed_at!).sort();
+    return {
+      count: kept.length,
+      pnl: Math.round(kept.reduce((s, r) => s + (r.pnl ?? 0), 0) * 100) / 100,
+      from: formatDay(times[0]),
+      to: formatDay(times.at(-1)),
+    };
+  }, [preview, excluded]);
 
   // Free preview image memory when files are removed or the page closes.
   const urls = useRef<string[]>([]);
@@ -85,7 +106,7 @@ export function ImportClient() {
         }
         result = await bacaScreenshot(form);
       } else {
-        result = await bacaLaporan(reportText);
+        result = await readReport(reportText);
       }
       if (!result.ok) {
         setMessage({ tone: "error", text: result.error });
@@ -115,23 +136,70 @@ export function ImportClient() {
 
   function save() {
     if (!trades || !preview) return;
-    const include = preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f));
+    const keep = new Set(preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f)));
     startSaving(async () => {
-      const account = accountChoice === "new" ? { new: draft } : { id: accountChoice };
-      const result = await simpanImpor({ source: mode, trades, include, account });
-      if (!result.ok) {
-        setMessage({ tone: "error", text: result.error });
-        return;
+      let account: { id: string } | { new: NewAccountDraft } = accountChoice === "new" ? { new: draft } : { id: accountChoice };
+      let inserted = 0;
+      let duplicates = 0;
+      let accountId = "";
+      setProgress({ done: 0, total: keep.size });
+      for (let i = 0; i < trades.length; i += SAVE_BATCH) {
+        const chunk = trades.slice(i, i + SAVE_BATCH);
+        const include = toTradeRows(chunk, mode).rows.map((r) => r.import_fingerprint!).filter((f) => keep.has(f));
+        if (!include.length) continue;
+        const result = await simpanImpor({ source: mode, trades: chunk, include, account });
+        if (!result.ok) {
+          setProgress(null);
+          setMessage({
+            tone: "error",
+            text: inserted ? `${result.error} ${inserted} trade sudah tersimpan sebelum gagal; impor ulang aman (tidak dobel).` : result.error,
+          });
+          return;
+        }
+        // The first batch creates the account if needed; the rest go to the same one.
+        accountId = result.accountId;
+        account = { id: accountId };
+        inserted += result.inserted;
+        duplicates += result.duplicates;
+        setProgress({ done: Math.min(inserted + duplicates, keep.size), total: keep.size });
       }
-      setSaved(result);
+      setProgress(null);
+      setSaved({ ok: true, inserted, duplicates, accountId });
       setTrades(null);
       setPicked([]);
       setReport("");
+      setReportFile(null);
       setMessage(null);
     });
   }
 
   const canRead = mode === "screenshot" ? picked.length > 0 : report.trim().length >= 20;
+
+  /**
+   * Standard MT5 / broker tables are read right here in the browser (fast,
+   * exact, any size); only unknown formats go to the AI on the server.
+   */
+  async function readReport(text: string): Promise<ReadResult> {
+    const statement = parseStatement(text);
+    if (statement) {
+      const valid = statement.trades.flatMap((t) => {
+        const parsed = extractedTradeSchema.safeParse(t);
+        return parsed.success ? [parsed.data] : [];
+      });
+      const { account, accounts } = await sarankanAkun({
+        detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
+        symbols: [...new Set(valid.map((t) => t.symbol))],
+      });
+      const note = statement.unmatched
+        ? `${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`
+        : null;
+      return { ok: true, trades: valid, invalid: statement.trades.length - valid.length, note, account, accounts };
+    }
+    if (text.length > MAX_REPORT_CHARS) {
+      return { ok: false, error: "Format laporan tidak dikenali. Pakai laporan History dari MT5 (Positions atau Deals)." };
+    }
+    return bacaLaporan(text);
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -221,11 +289,15 @@ export function ImportClient() {
           <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
             <div>
               <h2 className="font-semibold">Cek dulu sebelum disimpan</h2>
-              <p className="text-sm text-muted">Hapus centang untuk trade yang salah baca.</p>
+              <p className="text-sm text-muted">
+                {summary &&
+                  `${summary.count} trade · ${summary.from} – ${summary.to} · P&L ${formatSigned(summary.pnl)}. `}
+                Hapus centang untuk trade yang salah baca.
+              </p>
             </div>
             <button type="button" onClick={save} disabled={saving || selectedCount === 0} className="btn-primary">
               {saving && <Loader2 className="size-4 animate-spin" />}
-              Simpan {selectedCount} trade
+              {progress ? `Menyimpan ${progress.done} / ${progress.total}…` : `Simpan ${selectedCount} trade`}
             </button>
           </header>
           <AccountPicker
@@ -250,7 +322,7 @@ export function ImportClient() {
                 </tr>
               </thead>
               <tbody>
-                {preview.rows.map((row) => {
+                {preview.rows.slice(0, PREVIEW_LIMIT).map((row) => {
                   const key = row.import_fingerprint!;
                   const on = !excluded.has(key);
                   return (
@@ -289,6 +361,11 @@ export function ImportClient() {
               </tbody>
             </table>
           </div>
+          {preview.rows.length > PREVIEW_LIMIT && (
+            <p className="border-t border-border px-4 py-3 text-sm text-muted">
+              Menampilkan {PREVIEW_LIMIT} dari {preview.rows.length} trade. Semua trade yang tidak dihapus centangnya ikut disimpan.
+            </p>
+          )}
           {preview.rejected.length > 0 && (
             <p className="border-t border-border px-4 py-3 text-sm text-warn">
               {preview.rejected.length} trade tidak bisa dipakai:{" "}
@@ -323,7 +400,8 @@ function ReportFileButton({
       let text: string;
       if (kind === "xlsx") {
         const { default: readXlsxFile } = await import("read-excel-file/browser");
-        const sheets = await readXlsxFile(file);
+        const fixed = fixXlsxEncoding(new Uint8Array(await file.arrayBuffer()));
+        const sheets = await readXlsxFile(new Blob([fixed as BlobPart]));
         text = sheets.map((sheet) => rowsToText(sheet.data as Cell[][])).join("\n\n");
       } else {
         const raw = decodeText(new Uint8Array(await file.arrayBuffer()));

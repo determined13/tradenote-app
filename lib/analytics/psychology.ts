@@ -44,46 +44,107 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
   const rules = EMOTION_RULES;
   const sorted = [...trades].sort((a, b) => time(a.opened_at) - time(b.opened_at));
 
+  // One pass in open order, so thousands of trades stay fast:
+  // - `pending` holds earlier trades that have not closed yet at the current
+  //   open time, smallest close time first; `lastClosed` is the latest one
+  //   that has closed by then.
+  // - `sides` remembers, per symbol + direction, the last entry time and how
+  //   long earlier positions stay open.
+  const pending = new MinHeap<{ closeMs: number; index: number }>((a, b) => a.closeMs - b.closeMs || a.index - b.index);
+  let lastClosed: { closeMs: number; index: number } | null = null;
+  const sides = new Map<string, { lastEntryMs: number; openUntilMs: number }>();
+
   return sorted.map((trade, index) => {
     const openedAt = time(trade.opened_at);
-    const earlier = sorted.slice(0, index);
 
     // The most recent trade that had already closed when this one opened.
-    const lastClosed = earlier
-      .filter((t) => t.closed_at && time(t.closed_at) <= openedAt)
-      .sort((a, b) => time(b.closed_at!) - time(a.closed_at!))[0];
+    while (pending.size && pending.peek()!.closeMs <= openedAt) {
+      const closed = pending.pop()!;
+      if (!lastClosed || closed.closeMs > lastClosed.closeMs) lastClosed = closed;
+    }
+    const key = `${trade.symbol}\u0000${trade.direction}`;
+    const side = sides.get(key);
+    const result = label(trade, openedAt, lastClosed ? sorted[lastClosed.index] : null, side);
 
-    if (lastClosed && (lastClosed.pnl ?? 0) < 0) {
-      const gap = openedAt - time(lastClosed.closed_at!);
-      if (gap <= rules.revengeWindowMinutes * MINUTE && trade.quantity >= lastClosed.quantity * rules.revengeLotMultiplier) {
+    if (trade.closed_at) pending.push({ closeMs: time(trade.closed_at), index });
+    const closeMs = trade.closed_at ? time(trade.closed_at) : Infinity;
+    sides.set(key, { lastEntryMs: openedAt, openUntilMs: Math.max(side?.openUntilMs ?? -Infinity, closeMs) });
+    return result;
+  });
+
+  function label(
+    trade: T,
+    openedAt: number,
+    previous: T | null,
+    side: { lastEntryMs: number; openUntilMs: number } | undefined,
+  ): LabeledTrade<T> {
+    if (previous && (previous.pnl ?? 0) < 0) {
+      const gap = openedAt - time(previous.closed_at!);
+      if (gap <= rules.revengeWindowMinutes * MINUTE && trade.quantity >= previous.quantity * rules.revengeLotMultiplier) {
         return {
           ...trade,
           emotion: "REVENGE TRADING",
-          emotionReason: `Masuk ${minutes(gap)} menit setelah rugi, lot naik ${lot(lastClosed.quantity)} → ${lot(trade.quantity)}`,
+          emotionReason: `Masuk ${minutes(gap)} menit setelah rugi, lot naik ${lot(previous.quantity)} → ${lot(trade.quantity)}`,
         };
       }
     }
-
-    const sameSide = earlier.filter((t) => t.symbol === trade.symbol && t.direction === trade.direction);
-    const stillOpen = sameSide.find((t) => !t.closed_at || time(t.closed_at) > openedAt);
-    if (stillOpen) {
+    if (side && side.openUntilMs > openedAt) {
       return {
         ...trade,
         emotion: "FOMO / LAYERING",
         emotionReason: `Menumpuk posisi ${trade.symbol} saat posisi sebelumnya masih terbuka`,
       };
     }
-    const lastEntry = sameSide.at(-1);
-    if (lastEntry && openedAt - time(lastEntry.opened_at) <= rules.layeringWindowMinutes * MINUTE) {
+    if (side && openedAt - side.lastEntryMs <= rules.layeringWindowMinutes * MINUTE) {
       return {
         ...trade,
         emotion: "FOMO / LAYERING",
-        emotionReason: `Entry ${trade.symbol} lagi ${minutes(openedAt - time(lastEntry.opened_at))} menit setelah entry sebelumnya`,
+        emotionReason: `Entry ${trade.symbol} lagi ${minutes(openedAt - side.lastEntryMs)} menit setelah entry sebelumnya`,
       };
     }
-
     return { ...trade, emotion: "TENANG", emotionReason: "Tidak ada pola emosi" };
-  });
+  }
+}
+
+/** Small binary heap (smallest first). */
+class MinHeap<T> {
+  private items: T[] = [];
+  constructor(private compare: (a: T, b: T) => number) {}
+  get size() {
+    return this.items.length;
+  }
+  peek() {
+    return this.items[0];
+  }
+  push(item: T) {
+    const a = this.items;
+    a.push(item);
+    for (let i = a.length - 1; i > 0; ) {
+      const parent = (i - 1) >> 1;
+      if (this.compare(a[i], a[parent]) >= 0) break;
+      [a[i], a[parent]] = [a[parent], a[i]];
+      i = parent;
+    }
+  }
+  pop() {
+    const a = this.items;
+    const top = a[0];
+    const last = a.pop()!;
+    if (a.length) {
+      a[0] = last;
+      for (let i = 0; ; ) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < a.length && this.compare(a[l], a[m]) < 0) m = l;
+        if (r < a.length && this.compare(a[r], a[m]) < 0) m = r;
+        if (m === i) break;
+        [a[i], a[m]] = [a[m], a[i]];
+        i = m;
+      }
+    }
+    return top;
+  }
 }
 
 export type EmotionSummary = {

@@ -10,6 +10,9 @@ import { Trash2 } from "lucide-react";
 import { hapusTrade } from "./actions";
 import { BulkDeleteForm } from "./bulk-delete";
 
+/** Trades per page; emotion labels are still computed over all trades. */
+const PAGE_SIZE = 200;
+
 export const metadata: Metadata = { title: "Trades · TradeNote" };
 
 const SOURCE_LABEL = { manual: "Manual", screenshot: "Screenshot", broker_report: "Laporan" } as const;
@@ -29,7 +32,7 @@ export default function TradesPage({ searchParams }: PageProps<"/trades">) {
 }
 
 async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchParams">) {
-  const { akun } = await searchParams;
+  const { akun, hal } = await searchParams;
   const { accounts, account, trades } = await getSelectedAccount(akun);
   const closed = trades.filter((t) => t.status === "closed");
   const switcher = <AccountSwitcher accounts={accounts} currentId={account?.id ?? null} basePath="/trades" />;
@@ -49,11 +52,15 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
   }
 
   const labeled = labelEmotions(closed).reverse(); // newest first
+  const pages = Math.max(1, Math.ceil(labeled.length / PAGE_SIZE));
+  const page = Math.min(pages, Math.max(1, Number(typeof hal === "string" ? hal : 1) || 1));
+  const shown = labeled.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const pageHref = (p: number) => `/trades?akun=${account.id}&hal=${p}`;
 
   return (
     <>
       {switcher}
-      <BulkDeleteForm total={labeled.length}>
+      <BulkDeleteForm total={shown.length}>
         <div className="card overflow-x-auto">
           <table className="w-full min-w-[860px] text-sm">
             <thead className="text-left text-xs uppercase tracking-wide text-muted">
@@ -72,7 +79,7 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
               </tr>
             </thead>
             <tbody>
-              {labeled.map((t) => (
+              {shown.map((t) => (
                 <tr key={t.id} className="border-b border-border/60 last:border-0 hover:bg-surface-2/50">
                   <td className="py-2.5 pl-4">
                     <input
@@ -123,6 +130,28 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
           </table>
         </div>
       </BulkDeleteForm>
+      {pages > 1 && (
+        <nav aria-label="Halaman trade" className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted">
+          <span>
+            Trade {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, labeled.length)} dari {labeled.length} (terbaru dulu)
+          </span>
+          <span className="flex items-center gap-2">
+            {page > 1 && (
+              <Link href={pageHref(page - 1)} className="btn-ghost px-3 py-1.5 text-sm">
+                ← Lebih baru
+              </Link>
+            )}
+            <span>
+              Halaman {page} / {pages}
+            </span>
+            {page < pages && (
+              <Link href={pageHref(page + 1)} className="btn-ghost px-3 py-1.5 text-sm">
+                Lebih lama →
+              </Link>
+            )}
+          </span>
+        </nav>
+      )}
     </>
   );
 }

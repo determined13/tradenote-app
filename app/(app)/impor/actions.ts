@@ -6,7 +6,7 @@ import { requireUser } from "@/lib/auth";
 import { GeminiQuotaError } from "@/lib/gemini";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
 import { getAccounts, getLastUsedAccountId, getSymbolsByAccount } from "@/lib/data";
-import { suggestAccount, toAccountCurrency, type AccountRef, type AccountSuggestion } from "@/lib/import/accounts";
+import { suggestAccount, toAccountCurrency, type AccountRef, type AccountSuggestion, type DetectedAccount } from "@/lib/import/accounts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
 import { parseStatement } from "@/lib/import/statement";
@@ -14,24 +14,6 @@ import { parseStatement } from "@/lib/import/statement";
 export type ReadResult =
   | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[] } & Omit<ExtractResult, "detected">)
   | { ok: false; error: string };
-
-/** Adds the suggested account to a successful read. */
-async function withAccount(result: ExtractResult): Promise<ReadResult> {
-  const [accounts, symbolsByAccount, lastUsedAccountId] = await Promise.all([
-    getAccounts(),
-    getSymbolsByAccount(),
-    getLastUsedAccountId(),
-  ]);
-  const refs = accounts.map(({ id, name, currency, account_number }) => ({ id, name, currency, account_number }));
-  const account = suggestAccount({
-    accounts: refs,
-    detected: result.detected,
-    symbols: result.trades.map((t) => t.symbol),
-    symbolsByAccount,
-    lastUsedAccountId,
-  });
-  return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts: refs };
-}
 
 const AI_ERROR = "AI gagal membaca data. Coba lagi, atau kirim screenshot yang lebih jelas.";
 const QUOTA_ERROR = "Kuota AI untuk hari ini sudah habis. Coba lagi nanti, atau hubungi admin.";
@@ -44,6 +26,43 @@ function aiError(error: unknown) {
   if (/GEMINI_API_KEY|API key not valid|API_KEY_INVALID/i.test(message)) return CONFIG_ERROR;
   if (/high demand|overloaded|503|abort|timeout/i.test(message)) return BUSY_ERROR;
   return AI_ERROR;
+}
+
+/** The account an import most likely belongs to, plus all accounts for the picker. */
+async function suggestFor(detected: DetectedAccount, symbols: string[]) {
+  const [accounts, symbolsByAccount, lastUsedAccountId] = await Promise.all([
+    getAccounts(),
+    getSymbolsByAccount(),
+    getLastUsedAccountId(),
+  ]);
+  const refs: AccountRef[] = accounts.map(({ id, name, currency, account_number }) => ({ id, name, currency, account_number }));
+  const account = suggestAccount({ accounts: refs, detected, symbols, symbolsByAccount, lastUsedAccountId });
+  return { account, accounts: refs };
+}
+
+/** Adds the suggested account to a successful read. */
+async function withAccount(result: ExtractResult): Promise<ReadResult> {
+  const { account, accounts } = await suggestFor(result.detected, result.trades.map((t) => t.symbol));
+  return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts };
+}
+
+const suggestInput = z.object({
+  detected: z.object({
+    number: z.string().regex(/^\d{3,20}$/).nullable(),
+    currency: z.enum(["USD", "USC", "IDR"]).nullable(),
+    broker: z.string().max(80).nullable(),
+  }),
+  symbols: z.array(z.string().max(32)).max(5000),
+});
+
+/**
+ * Account suggestion for a report the browser already read (large MT5 PC
+ * files are parsed in the browser, so only this small summary is sent).
+ */
+export async function sarankanAkun(input: z.input<typeof suggestInput>) {
+  await requireUser();
+  const parsed = suggestInput.parse(input);
+  return suggestFor(parsed.detected, parsed.symbols);
 }
 
 export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {

@@ -117,3 +117,60 @@ describe("equityCurve and dailyPnl", () => {
     expect([...days.values()]).toEqual([{ pnl: 6.05, trades: 2 }]);
   });
 });
+
+describe("labelEmotions at scale", () => {
+  // The original, simple version: compares each trade with every earlier one.
+  function reference(trades: PsychTrade[]) {
+    const t = (iso: string) => Date.parse(iso);
+    const sorted = [...trades].sort((a, b) => t(a.opened_at) - t(b.opened_at));
+    return sorted.map((trade, index) => {
+      const openedAt = t(trade.opened_at);
+      const earlier = sorted.slice(0, index);
+      const lastClosed = earlier
+        .filter((x) => x.closed_at && t(x.closed_at) <= openedAt)
+        .sort((a, b) => t(b.closed_at!) - t(a.closed_at!))[0];
+      if (lastClosed && (lastClosed.pnl ?? 0) < 0) {
+        const gap = openedAt - t(lastClosed.closed_at!);
+        if (gap <= 15 * 60_000 && trade.quantity >= lastClosed.quantity * 1.5) return "REVENGE TRADING";
+      }
+      const sameSide = earlier.filter((x) => x.symbol === trade.symbol && x.direction === trade.direction);
+      if (sameSide.some((x) => !x.closed_at || t(x.closed_at) > openedAt)) return "FOMO / LAYERING";
+      const last = sameSide.at(-1);
+      if (last && openedAt - t(last.opened_at) <= 5 * 60_000) return "FOMO / LAYERING";
+      return "TENANG";
+    });
+  }
+
+  function randomTrades(n: number, seed: number): PsychTrade[] {
+    let s = seed;
+    const rand = () => ((s = (s * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const start = Date.UTC(2026, 0, 1);
+    return Array.from({ length: n }, (_, i) => {
+      const open = start + Math.floor(rand() * 60 * 24 * 60) * 60_000; // within 60 days, minute steps
+      const mins = Math.floor(rand() * 90);
+      return {
+        id: String(i),
+        symbol: ["XAUUSD", "EURUSD", "BTCUSD"][Math.floor(rand() * 3)],
+        direction: rand() < 0.5 ? "long" : "short",
+        quantity: [0.01, 0.02, 0.05, 0.1][Math.floor(rand() * 4)],
+        pnl: Math.round((rand() - 0.55) * 1000) / 100,
+        opened_at: new Date(open).toISOString(),
+        closed_at: rand() < 0.03 ? null : new Date(open + mins * 60_000).toISOString(),
+      } as PsychTrade;
+    });
+  }
+
+  it("gives exactly the same labels as the simple version", { timeout: 30_000 }, () => {
+    for (const seed of [1, 2, 3]) {
+      const trades = randomTrades(800, seed);
+      expect(labelEmotions(trades).map((x) => x.emotion)).toEqual(reference(trades));
+    }
+  });
+
+  it("labels 20,000 trades quickly", () => {
+    const trades = randomTrades(20_000, 42);
+    const t0 = performance.now();
+    labelEmotions(trades);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+});

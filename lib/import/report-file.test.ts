@@ -57,3 +57,17 @@ describe("reportFileKind", () => {
     ["photo.png", null],
   ])("%s → %s", (name, kind) => expect(reportFileKind(name)).toBe(kind));
 });
+
+describe("fixXlsxEncoding", () => {
+  it("re-encodes UTF-16 XML parts as UTF-8 and leaves other files alone", async () => {
+    const { strToU8, unzipSync, zipSync } = await import("fflate");
+    const { fixXlsxEncoding } = await import("./report-file");
+    const utf16 = (s: string) => new Uint8Array([0xff, 0xfe, ...Array.from(s, (c) => [c.charCodeAt(0) & 0xff, c.charCodeAt(0) >> 8]).flat()]);
+    const xlsx = zipSync({ "xl/workbook.xml": utf16('<?xml version="1.0"?><workbook/>'), "xl/media/a.png": new Uint8Array([0xff, 0xfe, 1, 2]) });
+    const fixed = unzipSync(fixXlsxEncoding(xlsx));
+    expect(new TextDecoder().decode(fixed["xl/workbook.xml"])).toBe('<?xml version="1.0"?><workbook/>');
+    expect(Array.from(fixed["xl/media/a.png"])).toEqual([0xff, 0xfe, 1, 2]);
+    const plain = zipSync({ "xl/workbook.xml": strToU8("<workbook/>") });
+    expect(fixXlsxEncoding(plain)).toBe(plain);
+  });
+});

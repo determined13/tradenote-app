@@ -2,6 +2,27 @@
 // tab-separated text that parseStatement() reads. Pure functions; the browser
 // does the file reading.
 
+import { strToU8, unzipSync, zipSync } from "fflate";
+
+/**
+ * MT5 PC writes the XML inside its .xlsx files as UTF-16, which most Excel
+ * readers reject. Re-encode those parts as UTF-8 and return a standard .xlsx.
+ * Files that are already UTF-8 come back unchanged.
+ */
+export function fixXlsxEncoding(xlsx: Uint8Array): Uint8Array {
+  const entries = unzipSync(xlsx);
+  let changed = false;
+  for (const [name, bytes] of Object.entries(entries)) {
+    const utf16 = (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff);
+    if (utf16 && /\.(xml|rels)$/i.test(name)) {
+      entries[name] = strToU8(decodeText(bytes).replace(/^﻿/, ""));
+      changed = true;
+    }
+  }
+  // Level 0 = store without compressing: the reader unzips it again right away.
+  return changed ? zipSync(entries, { level: 0 }) : xlsx;
+}
+
 export type Cell = string | number | boolean | Date | null | undefined;
 
 const pad = (n: number) => String(n).padStart(2, "0");
