@@ -41,6 +41,23 @@ describe("calculateLot", () => {
     expect(r).toMatchObject({ ok: true, lot: 0.02 });
   });
 
+  it("IDR account: converts the dollar loss with the USD/IDR rate", () => {
+    // Rp 16,300,000 balance, 1% = Rp 163,000 risk. $5 gold stop = $500 per lot = Rp 8,150,000 per lot → 0.02 lot
+    const r = calculateLot({
+      instrument: get("XAUUSD"),
+      balance: 16_300_000,
+      riskPct: 1,
+      entry: 2650,
+      stopLoss: 2645,
+      accountPerUsd: 16_300,
+    });
+    expect(r).toMatchObject({ ok: true, lot: 0.02, riskAmount: 163_000, lossPerLot: 8_150_000, actualRisk: 163_000 });
+    expect(calculateLot({ instrument: get("XAUUSD"), balance: 1, riskPct: 1, entry: 2, stopLoss: 1, accountPerUsd: 0 })).toEqual({
+      ok: false,
+      error: "Isi kurs USD ke mata uang akun.",
+    });
+  });
+
   it("rejects bad input", () => {
     expect(calculateLot({ instrument: get("XAUUSD"), balance: 0, riskPct: 1, entry: 1, stopLoss: 2 }).ok).toBe(false);
     expect(calculateLot({ instrument: get("XAUUSD"), balance: 100, riskPct: 1, entry: 2, stopLoss: 2 }).ok).toBe(false);

@@ -11,6 +11,7 @@ Next.js 16 (App Router, Cache Components) · Supabase (database + login) · Gemi
    - `supabase/migrations/20261025000000_create_trades.sql`
    - `supabase/migrations/20261025010000_licenses_settings_imports.sql`
    - `supabase/migrations/20261025020000_payment_events.sql`
+   - `supabase/migrations/20261025030000_idr_currency.sql`
 3. **Matikan pendaftaran publik** di Supabase → Authentication → Sign In / Providers → nonaktifkan "Allow new users to sign up". Akun pembeli dibuat otomatis oleh server saat login pertama.
 4. **Buat lisensi pertama** untuk tes:
    ```bash

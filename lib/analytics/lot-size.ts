@@ -2,7 +2,8 @@
 //
 // Works in account currency units. For cent accounts (USC) the same formula
 // gives cent lots, because both the balance and the lot are 1/100 of a
-// standard account on most brokers.
+// standard account on most brokers. For IDR accounts, pass the USD/IDR rate
+// as accountPerUsd.
 
 export type InstrumentPreset = {
   symbol: string;
@@ -40,6 +41,11 @@ export type LotInput = {
   usdToQuote?: number;
   lotStep?: number;
   minLot?: number;
+  /**
+   * Account currency units per 1 USD, for accounts not in dollars
+   * (for example 16300 for an IDR account). Defaults to 1 (USD or USC).
+   */
+  accountPerUsd?: number;
 };
 
 export type LotResult =
@@ -76,8 +82,11 @@ export function calculateLot(input: LotInput): LotResult {
   const stopDistance = Math.abs(entry - stopLoss);
   if (stopDistance === 0) return { ok: false, error: "Stop loss tidak boleh sama dengan entry." };
 
-  const rate = quoteToAccount(input);
-  if (rate == null) return { ok: false, error: `Isi kurs USD/${instrument.symbol.slice(3)} untuk pair ini.` };
+  const quoteToUsd = quoteToAccount(input);
+  if (quoteToUsd == null) return { ok: false, error: `Isi kurs USD/${instrument.symbol.slice(3)} untuk pair ini.` };
+  const accountPerUsd = input.accountPerUsd ?? 1;
+  if (!(accountPerUsd > 0)) return { ok: false, error: "Isi kurs USD ke mata uang akun." };
+  const rate = quoteToUsd * accountPerUsd;
 
   const riskAmount = (balance * riskPct) / 100;
   const lossPerLot = stopDistance * instrument.contractSize * rate;

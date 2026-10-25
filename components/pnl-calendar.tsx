@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import Link from "next/link";
-import { formatMoney, formatSigned } from "@/lib/format";
+import { formatCompactSigned, formatMoney } from "@/lib/format";
 import type { AccountCurrency } from "@/lib/types/trade";
 
 const WEEKDAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
@@ -81,7 +81,7 @@ export function PnlCalendar({
             >
               <span className="text-[10px] sm:text-xs">{i + 1}</span>
               {day && (
-                <span className="num hidden truncate text-[10px] font-medium sm:block sm:text-xs">{formatSigned(day.pnl)}</span>
+                <span className="num hidden truncate text-[10px] font-medium sm:block sm:text-xs">{formatCompactSigned(day.pnl, currency)}</span>
               )}
             </div>
           );

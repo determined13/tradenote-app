@@ -3,7 +3,7 @@
 import { AlertTriangle } from "lucide-react";
 import { useState } from "react";
 import { calculateLot, INSTRUMENTS } from "@/lib/analytics/lot-size";
-import { formatMoney, formatNumber } from "@/lib/format";
+import { formatMoney, formatNumber, parseAmount } from "@/lib/format";
 import type { AccountCurrency } from "@/lib/types/trade";
 
 export function LotCalculator({
@@ -21,17 +21,21 @@ export function LotCalculator({
   const [entry, setEntry] = useState("");
   const [stopLoss, setStopLoss] = useState("");
   const [usdToQuote, setUsdToQuote] = useState("");
+  const [usdIdr, setUsdIdr] = useState("");
 
   const instrument = INSTRUMENTS.find((i) => i.symbol === symbol)!;
   const isCross = !symbol.startsWith("USD") && !symbol.endsWith("USD");
   const touched = entry !== "" && stopLoss !== "";
+  const rupiah = currency === "IDR";
   const result = calculateLot({
     instrument,
-    balance: Number(balance),
-    riskPct: Number(riskPct),
-    entry: Number(entry),
-    stopLoss: Number(stopLoss),
-    usdToQuote: Number(usdToQuote) || undefined,
+    balance: parseAmount(balance, { thousandsDot: rupiah }),
+    riskPct: parseAmount(riskPct),
+    entry: parseAmount(entry),
+    stopLoss: parseAmount(stopLoss),
+    usdToQuote: parseAmount(usdToQuote) || undefined,
+    // Rupiah accounts: dollar losses are converted with the rate the trader enters.
+    accountPerUsd: rupiah ? parseAmount(usdIdr, { thousandsDot: true }) : undefined,
   });
 
   return (
@@ -47,8 +51,13 @@ export function LotCalculator({
           </select>
         </Field>
         <Field label={`Saldo akun (${currency})`}>
-          <NumberInput value={balance} onChange={setBalance} placeholder="1000" />
+          <NumberInput value={balance} onChange={setBalance} placeholder={currency === "IDR" ? "15000000" : "1000"} />
         </Field>
+        {currency === "IDR" && (
+          <Field label="Kurs USD/IDR saat ini">
+            <NumberInput value={usdIdr} onChange={setUsdIdr} placeholder="16300" />
+          </Field>
+        )}
         <Field label="Risiko per trade (%)">
           <NumberInput value={riskPct} onChange={setRiskPct} placeholder="1" />
         </Field>
@@ -114,7 +123,7 @@ function NumberInput({ value, onChange, placeholder }: { value: string; onChange
       inputMode="decimal"
       value={value}
       placeholder={placeholder}
-      onChange={(e) => onChange(e.target.value.replace(",", "."))}
+      onChange={(e) => onChange(e.target.value)}
       className="input num"
     />
   );

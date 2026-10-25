@@ -15,7 +15,7 @@ export type TradeMarket =
 export type TradeDirection = "long" | "short";
 export type TradeStatus = "open" | "closed" | "cancelled";
 export type TradeSource = "manual" | "screenshot" | "broker_report";
-export type AccountCurrency = "USD" | "USC";
+export type AccountCurrency = "USD" | "USC" | "IDR";
 export type LicenseStatus = "active" | "revoked";
 
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];

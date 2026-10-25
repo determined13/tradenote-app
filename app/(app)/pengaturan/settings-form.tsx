@@ -12,10 +12,11 @@ export function SettingsForm({ settings }: { settings: TraderSettings }) {
       <fieldset className="card grid gap-4 p-5 sm:grid-cols-2">
         <legend className="sr-only">Akun</legend>
         <h2 className="font-semibold sm:col-span-2">Akun</h2>
-        <Field label="Mata uang akun" hint="Pilih USC untuk akun cent.">
+        <Field label="Mata uang akun" hint="Samakan dengan mata uang saldo di MT5.">
           <select name="account_currency" defaultValue={settings.account_currency} className="input">
             <option value="USD">USD (akun standar)</option>
             <option value="USC">USC (akun cent)</option>
+            <option value="IDR">IDR (Rupiah)</option>
           </select>
         </Field>
         <Field label="Saldo awal" hint="Dipakai untuk equity curve dan drawdown dalam persen.">
