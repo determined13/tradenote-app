@@ -1,9 +1,9 @@
 "use client";
 
-import { Plus, Trash2 } from "lucide-react";
+import { Eraser, Plus, Trash2 } from "lucide-react";
 import { useActionState, useState } from "react";
 import type { TradingAccount } from "@/lib/types/trade";
-import { hapusAkun, simpanAkun, type SettingsState } from "./actions";
+import { hapusAkun, kosongkanAkun, simpanAkun, type SettingsState } from "./actions";
 
 const CURRENCIES = [
   ["USD", "USD (standar)"],
@@ -92,21 +92,35 @@ function AccountForm({ account, tradeCount = 0, onDone }: { account?: TradingAcc
         </div>
       </form>
       {account && (
-        <form
-          action={hapusAkun}
-          onSubmit={(e) => {
-            const warning = tradeCount
-              ? `Hapus akun "${account.name}" beserta ${tradeCount} trade di dalamnya? Ini tidak bisa dibatalkan.`
-              : `Hapus akun "${account.name}"?`;
-            if (!confirm(warning)) e.preventDefault();
-          }}
-          className="mt-3 border-t border-border pt-3"
-        >
-          <input type="hidden" name="id" value={account.id} />
-          <button type="submit" className="flex items-center gap-1.5 text-xs text-muted hover:text-loss">
-            <Trash2 className="size-3.5" /> Hapus akun{tradeCount ? ` dan ${tradeCount} trade` : ""}
-          </button>
-        </form>
+        <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 border-t border-border pt-3">
+          {tradeCount > 0 && (
+            <form
+              action={kosongkanAkun}
+              onSubmit={(e) => {
+                if (!confirm(`Hapus semua ${tradeCount} trade di akun "${account.name}"? Akunnya tetap ada. Ini tidak bisa dibatalkan.`)) e.preventDefault();
+              }}
+            >
+              <input type="hidden" name="id" value={account.id} />
+              <button type="submit" className="flex items-center gap-1.5 text-xs text-muted hover:text-loss">
+                <Eraser className="size-3.5" /> Kosongkan {tradeCount} trade
+              </button>
+            </form>
+          )}
+          <form
+            action={hapusAkun}
+            onSubmit={(e) => {
+              const warning = tradeCount
+                ? `Hapus akun "${account.name}" beserta ${tradeCount} trade di dalamnya? Ini tidak bisa dibatalkan.`
+                : `Hapus akun "${account.name}"?`;
+              if (!confirm(warning)) e.preventDefault();
+            }}
+          >
+            <input type="hidden" name="id" value={account.id} />
+            <button type="submit" className="flex items-center gap-1.5 text-xs text-muted hover:text-loss">
+              <Trash2 className="size-3.5" /> Hapus akun{tradeCount ? ` dan ${tradeCount} trade` : ""}
+            </button>
+          </form>
+        </div>
       )}
     </div>
   );

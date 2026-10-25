@@ -6,7 +6,9 @@ import { labelEmotions } from "@/lib/analytics/psychology";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { getSelectedAccount } from "@/lib/data";
 import { formatDateTime, formatMoney, formatNumber, pnlColor } from "@/lib/format";
-import { DeleteTradeButton } from "./delete-button";
+import { Trash2 } from "lucide-react";
+import { hapusTrade } from "./actions";
+import { BulkDeleteForm } from "./bulk-delete";
 
 export const metadata: Metadata = { title: "Trades · TradeNote" };
 
@@ -51,55 +53,76 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
   return (
     <>
       {switcher}
-      <div className="card overflow-x-auto">
-        <table className="w-full min-w-[860px] text-sm">
-          <thead className="text-left text-xs uppercase tracking-wide text-muted">
-            <tr className="border-b border-border">
-              <th className="px-4 py-3 font-medium">Buka</th>
-              <th className="px-2 py-3 font-medium">Simbol</th>
-              <th className="px-2 py-3 font-medium">Arah</th>
-              <th className="px-2 py-3 text-right font-medium">Lot</th>
-              <th className="px-2 py-3 text-right font-medium">Entry → Exit</th>
-              <th className="px-2 py-3 text-right font-medium">P&amp;L</th>
-              <th className="px-2 py-3 text-right font-medium">R</th>
-              <th className="px-2 py-3 font-medium">Emosi</th>
-              <th className="px-2 py-3 font-medium">Sumber</th>
-              <th className="w-10 px-4 py-3" />
-            </tr>
-          </thead>
-          <tbody>
-            {labeled.map((t) => (
-              <tr key={t.id} className="border-b border-border/60 last:border-0 hover:bg-surface-2/50">
-                <td className="whitespace-nowrap px-4 py-2.5 text-muted">{formatDateTime(t.opened_at)}</td>
-                <td className="px-2 py-2.5 font-medium">{t.symbol}</td>
-                <td className={`px-2 py-2.5 ${t.direction === "long" ? "text-profit" : "text-loss"}`}>
-                  {t.direction === "long" ? "Buy" : "Sell"}
-                </td>
-                <td className="num px-2 py-2.5 text-right">{formatNumber(t.quantity)}</td>
-                <td className="num whitespace-nowrap px-2 py-2.5 text-right text-muted">
-                  {formatNumber(t.entry_price, 5)} → {formatNumber(t.exit_price, 5)}
-                </td>
-                <td className={`num px-2 py-2.5 text-right font-medium ${pnlColor(t.pnl)}`}>
-                  {formatMoney(t.pnl, account.currency, { sign: true })}
-                </td>
-                <td className={`num px-2 py-2.5 text-right ${pnlColor(t.r_multiple)}`}>
-                  {t.r_multiple != null ? `${formatNumber(t.r_multiple)}R` : "–"}
-                </td>
-                <td className="px-2 py-2.5">
-                  <div className="flex flex-col items-start gap-1">
-                    <EmotionBadge emotion={t.emotion} />
-                    {t.emotion !== "TENANG" && <span className="text-xs text-muted">{t.emotionReason}</span>}
-                  </div>
-                </td>
-                <td className="px-2 py-2.5 text-xs text-muted">{SOURCE_LABEL[t.source]}</td>
-                <td className="px-4 py-2.5">
-                  <DeleteTradeButton id={t.id} label={`${t.symbol} ${formatDateTime(t.opened_at)}`} />
-                </td>
+      <BulkDeleteForm total={labeled.length}>
+        <div className="card overflow-x-auto">
+          <table className="w-full min-w-[860px] text-sm">
+            <thead className="text-left text-xs uppercase tracking-wide text-muted">
+              <tr className="border-b border-border">
+                <th className="w-10 py-3 pl-4" />
+                <th className="px-2 py-3 font-medium">Buka</th>
+                <th className="px-2 py-3 font-medium">Simbol</th>
+                <th className="px-2 py-3 font-medium">Arah</th>
+                <th className="px-2 py-3 text-right font-medium">Lot</th>
+                <th className="px-2 py-3 text-right font-medium">Entry → Exit</th>
+                <th className="px-2 py-3 text-right font-medium">P&amp;L</th>
+                <th className="px-2 py-3 text-right font-medium">R</th>
+                <th className="px-2 py-3 font-medium">Emosi</th>
+                <th className="px-2 py-3 font-medium">Sumber</th>
+                <th className="w-10 px-4 py-3" />
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {labeled.map((t) => (
+                <tr key={t.id} className="border-b border-border/60 last:border-0 hover:bg-surface-2/50">
+                  <td className="py-2.5 pl-4">
+                    <input
+                      type="checkbox"
+                      name="ids"
+                      value={t.id}
+                      aria-label={`Pilih trade ${t.symbol} ${formatDateTime(t.opened_at)}`}
+                      className="size-4 accent-[var(--loss)]"
+                    />
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-2.5 text-muted">{formatDateTime(t.opened_at)}</td>
+                  <td className="px-2 py-2.5 font-medium">{t.symbol}</td>
+                  <td className={`px-2 py-2.5 ${t.direction === "long" ? "text-profit" : "text-loss"}`}>
+                    {t.direction === "long" ? "Buy" : "Sell"}
+                  </td>
+                  <td className="num px-2 py-2.5 text-right">{formatNumber(t.quantity)}</td>
+                  <td className="num whitespace-nowrap px-2 py-2.5 text-right text-muted">
+                    {formatNumber(t.entry_price, 5)} → {formatNumber(t.exit_price, 5)}
+                  </td>
+                  <td className={`num px-2 py-2.5 text-right font-medium ${pnlColor(t.pnl)}`}>
+                    {formatMoney(t.pnl, account.currency, { sign: true })}
+                  </td>
+                  <td className={`num px-2 py-2.5 text-right ${pnlColor(t.r_multiple)}`}>
+                    {t.r_multiple != null ? `${formatNumber(t.r_multiple)}R` : "–"}
+                  </td>
+                  <td className="px-2 py-2.5">
+                    <div className="flex flex-col items-start gap-1">
+                      <EmotionBadge emotion={t.emotion} />
+                      {t.emotion !== "TENANG" && <span className="text-xs text-muted">{t.emotionReason}</span>}
+                    </div>
+                  </td>
+                  <td className="px-2 py-2.5 text-xs text-muted">{SOURCE_LABEL[t.source]}</td>
+                  <td className="px-4 py-2.5">
+                    <button
+                      type="submit"
+                      formAction={hapusTrade}
+                      name="id"
+                      value={t.id}
+                      className="text-muted hover:text-loss"
+                      aria-label={`Hapus trade ${t.symbol} ${formatDateTime(t.opened_at)}`}
+                    >
+                      <Trash2 className="size-4" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </BulkDeleteForm>
     </>
   );
 }

@@ -1,11 +1,12 @@
 "use client";
 
-import { ImagePlus, Loader2, ScanText, Trash2, X } from "lucide-react";
+import { FileSpreadsheet, ImagePlus, Loader2, ScanText, Trash2, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/format";
 import type { AccountRef, AccountSuggestion, NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_IMAGES, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
+import { csvToRows, decodeText, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
 import { toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
 import { bacaLaporan, bacaScreenshot, simpanImpor, type SaveResult } from "./actions";
 
@@ -16,6 +17,7 @@ export function ImportClient() {
   const [mode, setMode] = useState<Mode>("screenshot");
   const [picked, setPicked] = useState<Picked[]>([]);
   const [report, setReport] = useState("");
+  const [reportFile, setReportFile] = useState<string | null>(null);
   const [trades, setTrades] = useState<ExtractedTrade[] | null>(null);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ tone: "error" | "info"; text: string } | null>(null);
@@ -65,7 +67,7 @@ export function ImportClient() {
     });
   }
 
-  function read() {
+  function read(reportText = report) {
     reset();
     startReading(async () => {
       let result;
@@ -83,7 +85,7 @@ export function ImportClient() {
         }
         result = await bacaScreenshot(form);
       } else {
-        result = await bacaLaporan(report);
+        result = await bacaLaporan(reportText);
       }
       if (!result.ok) {
         setMessage({ tone: "error", text: result.error });
@@ -157,17 +159,32 @@ export function ImportClient() {
       {mode === "screenshot" ? (
         <Dropzone picked={picked} onAdd={addFiles} onRemove={removeFile} disabled={reading} />
       ) : (
-        <textarea
-          value={report}
-          onChange={(e) => setReport(e.target.value)}
-          rows={10}
-          placeholder="Paste isi email laporan harian / statement MT5 dari broker di sini…"
-          className="input min-h-48 font-mono text-sm"
-        />
+        <div className="flex flex-col gap-3">
+          <ReportFileButton
+            disabled={reading}
+            onText={(text, name) => {
+              setReport(text);
+              setReportFile(name);
+              read(text);
+            }}
+            onError={(text) => setMessage({ tone: "error", text })}
+          />
+          {reportFile && <p className="text-xs text-muted">Dari file: {reportFile}</p>}
+          <textarea
+            value={report}
+            onChange={(e) => {
+              setReport(e.target.value);
+              setReportFile(null);
+            }}
+            rows={10}
+            placeholder="…atau paste isi email laporan harian / statement MT5 dari broker di sini"
+            className="input min-h-48 font-mono text-sm"
+          />
+        </div>
       )}
 
       <div className="flex flex-wrap items-center gap-3">
-        <button type="button" onClick={read} disabled={!canRead || reading || saving} className="btn-primary">
+        <button type="button" onClick={() => read()} disabled={!canRead || reading || saving} className="btn-primary">
           {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
           {reading ? "AI sedang membaca…" : "Baca dengan AI"}
         </button>
@@ -281,6 +298,84 @@ export function ImportClient() {
         </section>
       )}
     </div>
+  );
+}
+
+/** Reads XLSX, HTML, CSV or TXT reports from MT5 PC in the browser and returns table text. */
+function ReportFileButton({
+  disabled,
+  onText,
+  onError,
+}: {
+  disabled: boolean;
+  onText: (text: string, fileName: string) => void;
+  onError: (message: string) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [loading, setLoading] = useState(false);
+
+  async function load(file: File) {
+    const kind = reportFileKind(file.name);
+    if (!kind) return onError("Format file belum didukung. Pakai XLSX, HTML, CSV atau TXT dari MT5.");
+    if (file.size > 15 * 1024 * 1024) return onError("File terlalu besar (maks 15 MB). Export periode yang lebih pendek.");
+    setLoading(true);
+    try {
+      let text: string;
+      if (kind === "xlsx") {
+        const { default: readXlsxFile } = await import("read-excel-file/browser");
+        const sheets = await readXlsxFile(file);
+        text = sheets.map((sheet) => rowsToText(sheet.data as Cell[][])).join("\n\n");
+      } else {
+        const raw = decodeText(new Uint8Array(await file.arrayBuffer()));
+        text = kind === "html" ? rowsToText(htmlToRows(raw)) : kind === "csv" ? rowsToText(csvToRows(raw)) : raw;
+      }
+      if (text.trim().length < 20) return onError("File kosong atau tidak berisi tabel trade.");
+      onText(text, file.name);
+    } catch (error) {
+      console.error(error);
+      onError("File tidak bisa dibaca. Pastikan ini laporan yang di-export dari MT5.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        disabled={disabled || loading}
+        onClick={() => input.current?.click()}
+        className="flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-border px-4 py-6 text-sm hover:border-muted"
+      >
+        {loading ? <Loader2 className="size-5 animate-spin text-muted" /> : <FileSpreadsheet className="size-5 text-muted" />}
+        <span>
+          <span className="font-medium">Upload file laporan MT5 PC</span>
+          <span className="text-muted"> · XLSX, HTML, CSV</span>
+        </span>
+      </button>
+      <input
+        ref={input}
+        type="file"
+        accept=".xlsx,.html,.htm,.csv,.txt,.tsv"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void load(file);
+          e.target.value = "";
+        }}
+      />
+    </>
+  );
+}
+
+/** HTML report tables → rows of cell text, expanding colspan so columns stay aligned. */
+function htmlToRows(html: string): Cell[][] {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  return Array.from(doc.querySelectorAll("tr"), (tr) =>
+    Array.from(tr.querySelectorAll("th, td")).flatMap((cell) => {
+      const span = Math.max(1, Number((cell as HTMLTableCellElement).colSpan) || 1);
+      return [cell.textContent?.trim() ?? "", ...Array<string>(span - 1).fill("")];
+    }),
   );
 }
 

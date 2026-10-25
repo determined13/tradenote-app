@@ -12,22 +12,68 @@ export const DEFAULT_CHECKLIST = [
   "Tidak sedang kesal atau buru-buru balas rugi",
 ];
 
-/** All trades of the signed-in user, oldest first. */
-export const getTrades = cache(async (): Promise<Trade[]> => {
+const PAGE_SIZE = 1000; // Supabase returns at most 1000 rows per request
+
+/** Trades of one account, oldest first. Only this account is loaded, so pages stay fast with many accounts. */
+export const getTradesForAccount = cache(async (accountId: string): Promise<Trade[]> => {
   const { supabase } = await requireUser();
-  const pageSize = 1000; // Supabase returns at most 1000 rows per request
   const all: Trade[] = [];
-  for (let from = 0; ; from += pageSize) {
+  for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await supabase
       .from("trades")
       .select("*")
+      .eq("account_id", accountId)
       .order("opened_at", { ascending: true })
       .order("id", { ascending: true })
-      .range(from, from + pageSize - 1);
+      .range(from, from + PAGE_SIZE - 1);
     if (error) throw new Error(`Could not load trades: ${error.message}`);
     all.push(...data);
-    if (data.length < pageSize) return all;
+    if (data.length < PAGE_SIZE) return all;
   }
+});
+
+/** Account of the most recently saved trade, or null when there are no trades. */
+export const getLastUsedAccountId = cache(async (): Promise<string | null> => {
+  const { supabase } = await requireUser();
+  const { data, error } = await supabase
+    .from("trades")
+    .select("account_id")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`Could not load the latest trade: ${error.message}`);
+  return data?.account_id ?? null;
+});
+
+/** Symbols traded per account, used to guess the account of a screenshot. */
+export const getSymbolsByAccount = cache(async (): Promise<Map<string, Set<string>>> => {
+  const { supabase } = await requireUser();
+  const symbols = new Map<string, Set<string>>();
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("trades")
+      .select("account_id, symbol")
+      .order("id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(`Could not load symbols: ${error.message}`);
+    for (const row of data) {
+      if (!symbols.has(row.account_id)) symbols.set(row.account_id, new Set());
+      symbols.get(row.account_id)!.add(row.symbol);
+    }
+    if (data.length < PAGE_SIZE) return symbols;
+  }
+});
+
+/** Number of trades per account id. */
+export const getTradeCounts = cache(async (accountIds: string[]): Promise<Record<string, number>> => {
+  const { supabase } = await requireUser();
+  const counts = await Promise.all(
+    accountIds.map(async (id) => {
+      const { count } = await supabase.from("trades").select("id", { count: "exact", head: true }).eq("account_id", id);
+      return [id, count ?? 0] as const;
+    }),
+  );
+  return Object.fromEntries(counts);
 });
 
 /** The user's trading accounts, oldest first. */
@@ -43,11 +89,11 @@ export const getAccounts = cache(async (): Promise<TradingAccount[]> => {
  * recently saved trade, else the first account. Includes that account's trades.
  */
 export async function getSelectedAccount(akun: string | string[] | undefined) {
-  const [accounts, trades] = await Promise.all([getAccounts(), getTrades()]);
+  const accounts = await getAccounts();
   const requested = typeof akun === "string" ? accounts.find((a) => a.id === akun) : undefined;
-  const latest = trades.reduce<Trade | null>((last, t) => (!last || t.created_at > last.created_at ? t : last), null);
-  const account = requested ?? accounts.find((a) => a.id === latest?.account_id) ?? accounts[0] ?? null;
-  return { accounts, account, trades: account ? trades.filter((t) => t.account_id === account.id) : [] };
+  const lastUsed = requested ? null : await getLastUsedAccountId();
+  const account = requested ?? accounts.find((a) => a.id === lastUsed) ?? accounts[0] ?? null;
+  return { accounts, account, trades: account ? await getTradesForAccount(account.id) : [] };
 }
 
 /** The user's settings, or defaults if they never saved any. */

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { requireUser } from "@/lib/auth";
 import { GeminiQuotaError } from "@/lib/gemini";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
-import { getAccounts, getTrades } from "@/lib/data";
+import { getAccounts, getLastUsedAccountId, getSymbolsByAccount } from "@/lib/data";
 import { suggestAccount, toAccountCurrency, type AccountRef, type AccountSuggestion } from "@/lib/import/accounts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
@@ -17,20 +17,18 @@ export type ReadResult =
 
 /** Adds the suggested account to a successful read. */
 async function withAccount(result: ExtractResult): Promise<ReadResult> {
-  const [accounts, trades] = await Promise.all([getAccounts(), getTrades()]);
-  const symbolsByAccount = new Map<string, Set<string>>();
-  for (const t of trades) {
-    if (!symbolsByAccount.has(t.account_id)) symbolsByAccount.set(t.account_id, new Set());
-    symbolsByAccount.get(t.account_id)!.add(t.symbol);
-  }
-  const latest = trades.reduce<(typeof trades)[number] | null>((last, t) => (!last || t.created_at > last.created_at ? t : last), null);
+  const [accounts, symbolsByAccount, lastUsedAccountId] = await Promise.all([
+    getAccounts(),
+    getSymbolsByAccount(),
+    getLastUsedAccountId(),
+  ]);
   const refs = accounts.map(({ id, name, currency, account_number }) => ({ id, name, currency, account_number }));
   const account = suggestAccount({
     accounts: refs,
     detected: result.detected,
     symbols: result.trades.map((t) => t.symbol),
     symbolsByAccount,
-    lastUsedAccountId: latest?.account_id ?? null,
+    lastUsedAccountId,
   });
   return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts: refs };
 }

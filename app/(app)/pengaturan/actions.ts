@@ -94,3 +94,14 @@ export async function hapusAkun(formData: FormData) {
   if (error) console.error("Delete trading account failed", error);
   revalidatePath("/", "layout");
 }
+
+/** Deletes all trades of an account but keeps the account. */
+export async function kosongkanAkun(formData: FormData) {
+  const { supabase } = await requireUser();
+  const id = z.uuid().safeParse(formData.get("id"));
+  if (!id.success) return;
+
+  const { error } = await supabase.from("trades").delete().eq("account_id", id.data);
+  if (error) console.error("Emptying trading account failed", error);
+  revalidatePath("/", "layout");
+}

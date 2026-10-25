@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
-import { getAccounts, getSettings, getTrades } from "@/lib/data";
+import { getAccounts, getSettings, getTradeCounts } from "@/lib/data";
 import { AccountsSection } from "./accounts-section";
 import { SettingsForm } from "./settings-form";
 
@@ -21,9 +21,8 @@ export default function PengaturanPage() {
 }
 
 async function Settings() {
-  const [settings, accounts, trades] = await Promise.all([getSettings(), getAccounts(), getTrades()]);
-  const tradeCounts: Record<string, number> = {};
-  for (const t of trades) tradeCounts[t.account_id] = (tradeCounts[t.account_id] ?? 0) + 1;
+  const [settings, accounts] = await Promise.all([getSettings(), getAccounts()]);
+  const tradeCounts = await getTradeCounts(accounts.map((a) => a.id));
   return (
     <>
       <AccountsSection accounts={accounts} tradeCounts={tradeCounts} />
