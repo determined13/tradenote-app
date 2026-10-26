@@ -8,6 +8,7 @@ import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAcc
 import { MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
 import { factsFromStatement, importQuality, type ImportQuality, type SourceFacts } from "@/lib/import/quality";
+import { hashImage, readCache, splitByImage, writeCache } from "@/lib/import/screenshot-cache";
 import { parseStatement } from "@/lib/import/statement";
 import { extractedTradeSchema, toTradeRows, type ExtractedTrade, type ImportRow } from "@/lib/import/mt5";
 import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
@@ -44,6 +45,16 @@ export function ImportClient() {
   const [reading, startReading] = useTransition();
   const [saving, startSaving] = useTransition();
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  // Seconds until the AI may be asked again after a failure (retrying at once burns quota).
+  const [cooldown, setCooldown] = useState(0);
+  // Screenshots of the last read that came from this browser's memory instead of the AI.
+  const [fromMemory, setFromMemory] = useState(0);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const id = setTimeout(() => setCooldown((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(id);
+  }, [cooldown]);
 
   const preview = useMemo(() => (trades ? toTradeRows(trades, mode) : null), [trades, mode]);
   const selectedCount = preview ? preview.rows.filter((r) => !excluded.has(r.import_fingerprint!)).length : 0;
@@ -106,6 +117,7 @@ export function ImportClient() {
     setExcluded(new Set());
     setMessage(null);
     setSaved(null);
+    setFromMemory(0);
   }
 
   function addFiles(files: FileList | File[]) {
@@ -128,28 +140,15 @@ export function ImportClient() {
     });
   }
 
-  function read(reportText = report) {
+  /** `fresh`: ask the AI again even for screenshots read before. */
+  function read(reportText = report, fresh = false) {
     reset();
     startReading(async () => {
-      let result;
-      if (mode === "screenshot") {
-        const form = new FormData();
-        let total = 0;
-        for (const p of picked) {
-          const image = await shrinkImage(p.file);
-          total += image.size;
-          form.append("images", image, p.file.name);
-        }
-        if (total > MAX_UPLOAD_BYTES) {
-          setMessage({ tone: "error", text: "Total ukuran screenshot terlalu besar. Kurangi jumlahnya, lalu impor sisanya di batch berikutnya." });
-          return;
-        }
-        result = await bacaScreenshot(form);
-      } else {
-        result = await readReport(reportText);
-      }
+      const result = mode === "screenshot" ? await readScreenshots(fresh) : await readReport(reportText);
+      if (!result) return;
       if (!result.ok) {
         setMessage({ tone: "error", text: result.error });
+        if (result.retryAfterSec) setCooldown(result.retryAfterSec);
         return;
       }
       setTrades(result.trades);
@@ -213,7 +212,60 @@ export function ImportClient() {
     });
   }
 
-  const canRead = mode === "screenshot" ? picked.length > 0 : report.trim().length >= 20;
+  const canRead = mode === "screenshot" ? picked.length > 0 && cooldown === 0 : report.trim().length >= 20;
+
+  /**
+   * Screenshots read before in this browser are taken from memory; only new
+   * ones go to the AI. Returns null after showing an error itself.
+   */
+  async function readScreenshots(fresh: boolean): Promise<ReadResult | null> {
+    const hashes = await Promise.all(picked.map((p) => hashImage(p.file).catch(() => "")));
+    const cache = fresh ? {} : readCache();
+    const known = picked.map((_, i) => (hashes[i] ? cache[hashes[i]]?.trades ?? null : null));
+    const todo = picked.map((p, i) => ({ p, i, hash: hashes[i] })).filter((x) => !known[x.i]);
+
+    let server: Extract<ReadResult, { ok: true }> | null = null;
+    let unplaced: ExtractedTrade[] = [];
+    if (todo.length) {
+      const form = new FormData();
+      let total = 0;
+      for (const { p } of todo) {
+        const image = await shrinkImage(p.file);
+        total += image.size;
+        form.append("images", image, p.file.name);
+      }
+      if (total > MAX_UPLOAD_BYTES) {
+        setMessage({ tone: "error", text: "Total ukuran screenshot terlalu besar. Kurangi jumlahnya, lalu impor sisanya di batch berikutnya." });
+        return null;
+      }
+      const result = await bacaScreenshot(form);
+      if (!result.ok) return result;
+      server = result;
+      // Remember each screenshot's trades, numbered by the AI as image 1, 2, … of this request.
+      const split = splitByImage(result.trades, todo.length);
+      if (split) {
+        todo.forEach((x, k) => (known[x.i] = split[k]));
+        writeCache(Object.fromEntries(todo.flatMap((x, k) => (x.hash && split[k].length ? [[x.hash, split[k]]] : []))));
+      } else {
+        unplaced = result.trades.map((t) => ({ ...t, image: t.image && t.image <= todo.length ? todo[t.image - 1].i + 1 : null }));
+      }
+    }
+
+    // Number screenshots by their place in the picked list, so twins in one image stay apart.
+    const trades = [...known.flatMap((list, i) => (list ?? []).map((t) => ({ ...t, image: i + 1 }))), ...unplaced];
+    const remembered = picked.length - todo.length;
+    setFromMemory(remembered);
+    const suggested = server ?? (await sarankanAkun({ detected: { number: null, currency: null, broker: null }, symbols: [...new Set(trades.map((t) => t.symbol))] }));
+    return {
+      ok: true,
+      trades,
+      invalid: server?.invalid ?? 0,
+      note: server?.note ?? null,
+      account: suggested.account,
+      accounts: suggested.accounts,
+      facts: server?.facts ?? { kind: "screenshot", invalid: 0, unmatched: 0, unsupported: 0, reportedNet: null },
+    };
+  }
 
   /**
    * Standard MT5 / broker tables are read right here in the browser (fast,
@@ -292,7 +344,13 @@ export function ImportClient() {
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" onClick={() => read()} disabled={!canRead || reading || saving} className="btn-primary">
           {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
-          {reading ? "AI sedang membaca…" : "Baca dengan AI"}
+          {reading
+            ? "AI sedang membaca…"
+            : mode === "screenshot" && cooldown > 0
+              ? cooldown > 300
+                ? "Kuota AI habis"
+                : `Coba lagi dalam ${cooldown} dtk`
+              : "Baca dengan AI"}
         </button>
         {mode === "screenshot" && picked.length > 0 && !reading && (
           <span className="text-sm text-muted">
@@ -307,6 +365,17 @@ export function ImportClient() {
           className={`rounded-lg border px-3 py-2 text-sm ${message.tone === "error" ? "border-loss/30 bg-loss/10 text-loss" : "border-accent/30 bg-accent/10 text-accent"}`}
         >
           {message.text}
+        </p>
+      )}
+
+      {fromMemory > 0 && !reading && (
+        <p role="status" className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
+          {fromMemory === picked.length ? "Semua" : fromMemory} screenshot sudah pernah dibaca di browser ini, jadi diambil dari memori tanpa memakai kuota AI.
+          {cooldown === 0 && (
+            <button type="button" onClick={() => read(report, true)} className="text-accent hover:underline">
+              Baca ulang dengan AI
+            </button>
+          )}
         </p>
       )}
 

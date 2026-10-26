@@ -6,6 +6,7 @@ import { requireUser } from "@/lib/auth";
 import { GeminiQuotaError } from "@/lib/gemini";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
 import { getAccounts, getLastUsedAccountId, getSymbolsByAccount } from "@/lib/data";
+import { dayKey, formatTime } from "@/lib/format";
 import {
   sameBrokerName,
   suggestAccount,
@@ -21,19 +22,44 @@ import { parseStatement } from "@/lib/import/statement";
 
 export type ReadResult =
   | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[]; facts: SourceFacts } & Omit<ExtractResult, "detected">)
-  | { ok: false; error: string };
+  /** `retryAfterSec`: how long the read button waits, so retries do not burn AI quota. */
+  | { ok: false; error: string; retryAfterSec?: number };
 
-const AI_ERROR = "AI gagal membaca data. Coba lagi, atau kirim screenshot yang lebih jelas.";
-const QUOTA_ERROR = "Kuota AI untuk hari ini sudah habis. Coba lagi nanti, atau hubungi admin.";
-const CONFIG_ERROR = "Layanan AI belum dikonfigurasi di server (GEMINI_API_KEY). Hubungi admin.";
-const BUSY_ERROR = "Server AI sedang sibuk. Tunggu sebentar lalu coba lagi.";
+const PATIENCE = "Tiap percobaan memakai kuota AI, jadi tunggu dulu sebelum mencoba lagi.";
 
-function aiError(error: unknown) {
-  if (error instanceof GeminiQuotaError) return QUOTA_ERROR;
+/** "jam 14:00 WIB" today, or "besok jam 14:00 WIB". */
+function whenLabel(sec: number) {
+  const at = new Date(Date.now() + sec * 1000);
+  const tomorrow = dayKey(at) !== dayKey(new Date());
+  return `${tomorrow ? "besok " : ""}jam ${formatTime(at.toISOString())} WIB`;
+}
+
+function aiError(error: unknown): Extract<ReadResult, { ok: false }> {
+  if (error instanceof GeminiQuotaError) {
+    if (error.daily) {
+      // The free tier resets at midnight Pacific time (14:00 or 15:00 WIB).
+      const wait = error.retryAfterSec ?? 6 * 3600;
+      return {
+        ok: false,
+        error: `Kuota AI gratis hari ini sudah habis untuk semua model. Pulih sekitar ${whenLabel(wait)}. Sementara itu, laporan dari email broker atau file MT5 PC tetap bisa diimpor tanpa AI.`,
+        retryAfterSec: wait,
+      };
+    }
+    const wait = Math.min(Math.max(error.retryAfterSec ?? 60, 10), 120);
+    return {
+      ok: false,
+      error: `Terlalu banyak percobaan dalam semenit, jadi AI menolak sementara. Coba lagi dalam ${wait} detik.`,
+      retryAfterSec: wait,
+    };
+  }
   const message = String((error as Error)?.message ?? "");
-  if (/GEMINI_API_KEY|API key not valid|API_KEY_INVALID/i.test(message)) return CONFIG_ERROR;
-  if (/high demand|overloaded|503|abort|timeout/i.test(message)) return BUSY_ERROR;
-  return AI_ERROR;
+  if (/GEMINI_API_KEY|API key not valid|API_KEY_INVALID/i.test(message)) {
+    return { ok: false, error: "Layanan AI belum dikonfigurasi di server (GEMINI_API_KEY). Hubungi admin." };
+  }
+  if (/high demand|overloaded|503|abort|timeout/i.test(message)) {
+    return { ok: false, error: `Server AI sedang sibuk atau lambat. ${PATIENCE}`, retryAfterSec: 20 };
+  }
+  return { ok: false, error: `AI gagal membaca data. Kirim screenshot yang lebih jelas. ${PATIENCE}`, retryAfterSec: 10 };
 }
 
 /** The account an import most likely belongs to, plus all accounts for the picker. */
@@ -104,7 +130,7 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
     return await withAccount(result, aiFacts("screenshot", result.invalid));
   } catch (error) {
     console.error("Screenshot extraction failed", error);
-    return { ok: false, error: aiError(error) };
+    return aiError(error);
   }
 }
 
@@ -142,7 +168,7 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
     return await withAccount(result, aiFacts("ai_report", result.invalid));
   } catch (error) {
     console.error("Report extraction failed", error);
-    return { ok: false, error: aiError(error) };
+    return aiError(error);
   }
 }
 

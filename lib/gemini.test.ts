@@ -22,6 +22,16 @@ vi.mock("@google/generative-ai", () => ({
 const httpError = (status: number, message: string) => Object.assign(new Error(message), { status });
 const busy = () => httpError(503, "[503 ] This model is currently experiencing high demand.");
 const quota = () => httpError(429, "[429 ] You exceeded your current quota");
+// What Google sends: which limit was hit, and when to retry.
+const limited = (quotaId: string, retryDelay: string) =>
+  Object.assign(httpError(429, "[429 ] You exceeded your current quota"), {
+    errorDetails: [
+      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId }] },
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay },
+    ],
+  });
+const perDay = (delay = "53500s") => limited("GenerateRequestsPerDayPerProjectPerModel-FreeTier", delay);
+const perMinute = (delay = "37.4s") => limited("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", delay);
 
 describe("generateJSON model fallback", () => {
   beforeEach(() => {
@@ -57,17 +67,32 @@ describe("generateJSON model fallback", () => {
   });
 
   it("throws GeminiQuotaError when every model is out of quota", async () => {
-    for (const m of ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.8-flash"]) outcomes.set(m, [quota()]);
+    for (const m of ["gemini-3.5-flash", "gemini-3.6-flash"]) outcomes.set(m, [quota()]);
     const { generateJSON, GeminiQuotaError } = await import("./gemini");
     await expect(generateJSON("hi")).rejects.toBeInstanceOf(GeminiQuotaError);
+    expect(calls).toEqual(["gemini-3.5-flash", "gemini-3.6-flash"]);
+  });
+
+  it("tells the daily limit from the per-minute limit", async () => {
+    outcomes.set("gemini-3.5-flash", [perMinute("37.4s")]);
+    outcomes.set("gemini-3.6-flash", [perDay("53500s")]);
+    const { generateJSON } = await import("./gemini");
+    await expect(generateJSON("hi")).rejects.toMatchObject({ name: "GeminiQuotaError", daily: false, retryAfterSec: 38 });
+
+    outcomes.set("gemini-3.5-flash", [perDay("50000s")]);
+    outcomes.set("gemini-3.6-flash", [perDay("53500s")]);
+    await expect(generateJSON("hi")).rejects.toMatchObject({ daily: true, retryAfterSec: 50000 });
   });
 
   it("moves on after a timeout or a retired model", async () => {
     outcomes.set("gemini-3.5-flash", [new Error("Request aborted when fetching")]);
-    outcomes.set("gemini-3.6-flash", [httpError(404, "model is no longer available")]);
-    outcomes.set("gemini-3.8-flash", ['{"ok":4}']);
+    outcomes.set("gemini-3.6-flash", ['{"ok":4}']);
     const { generateJSON } = await import("./gemini");
     await expect(generateJSON("hi")).resolves.toEqual({ ok: 4 });
+
+    outcomes.set("gemini-3.5-flash", [httpError(404, "model is no longer available")]);
+    outcomes.set("gemini-3.6-flash", ['{"ok":5}']);
+    await expect(generateJSON("hi")).resolves.toEqual({ ok: 5 });
   });
 
   it("does not try other models for a bad request", async () => {
