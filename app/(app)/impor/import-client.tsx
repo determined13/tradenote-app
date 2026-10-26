@@ -7,9 +7,11 @@ import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/form
 import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
-import { parseStatement, statementNote } from "@/lib/import/statement";
-import { extractedTradeSchema, toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
-import { bacaLaporan, bacaScreenshot, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
+import { factsFromStatement, importQuality, type ImportQuality, type SourceFacts } from "@/lib/import/quality";
+import { parseStatement } from "@/lib/import/statement";
+import { extractedTradeSchema, toTradeRows, type ExtractedTrade, type ImportRow } from "@/lib/import/mt5";
+import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
+import { ImportQualityCard, type DuplicateState } from "./import-quality";
 
 type Mode = "screenshot" | "broker_report";
 type Picked = { id: string; file: File; url: string };
@@ -30,7 +32,10 @@ export function ImportClient() {
   const [trades, setTrades] = useState<ExtractedTrade[] | null>(null);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ tone: "error" | "info"; text: string } | null>(null);
-  const [saved, setSaved] = useState<Extract<SaveResult, { ok: true }> | null>(null);
+  const [saved, setSaved] = useState<(Extract<SaveResult, { ok: true }> & { quality: ImportQuality | null }) | null>(null);
+  const [facts, setFacts] = useState<SourceFacts | null>(null);
+  // Result of the duplicate check, tied to the rows and account it was made for.
+  const [dupCheck, setDupCheck] = useState<{ rows: ImportRow[]; accountId: string; count: number | null } | null>(null);
   // Which account the import goes to: an account id, or "new" with a draft.
   const [accounts, setAccounts] = useState<AccountRef[]>([]);
   const [suggestion, setSuggestion] = useState<AccountSuggestion | null>(null);
@@ -42,6 +47,40 @@ export function ImportClient() {
 
   const preview = useMemo(() => (trades ? toTradeRows(trades, mode) : null), [trades, mode]);
   const selectedCount = preview ? preview.rows.filter((r) => !excluded.has(r.import_fingerprint!)).length : 0;
+  const quality = useMemo(
+    () => (preview?.rows.length && facts ? importQuality(preview, facts, preview.rows.length - selectedCount) : null),
+    [preview, facts, selectedCount],
+  );
+
+  // Before saving, count how many of these trades the chosen account already has.
+  useEffect(() => {
+    if (!preview?.rows.length || accountChoice === "new") return;
+    let live = true;
+    const rows = preview.rows;
+    const times = rows.map((r) => r.closed_at!).sort();
+    hitungDuplikat({
+      accountId: accountChoice,
+      fingerprints: rows.map((r) => r.import_fingerprint!),
+      from: times[0],
+      to: times[times.length - 1],
+    })
+      .catch(() => null)
+      .then((count) => {
+        if (live) setDupCheck({ rows, accountId: accountChoice, count });
+      });
+    return () => {
+      live = false;
+    };
+  }, [preview, accountChoice]);
+  const duplicates: DuplicateState =
+    accountChoice === "new"
+      ? { status: "new" }
+      : dupCheck && dupCheck.rows === preview?.rows && dupCheck.accountId === accountChoice
+        ? dupCheck.count == null
+          ? { status: "error" }
+          : { status: "done", count: dupCheck.count }
+        : { status: "checking" };
+
   const summary = useMemo(() => {
     if (!preview?.rows.length) return null;
     const kept = preview.rows.filter((r) => !excluded.has(r.import_fingerprint!));
@@ -63,6 +102,7 @@ export function ImportClient() {
 
   function reset() {
     setTrades(null);
+    setFacts(null);
     setExcluded(new Set());
     setMessage(null);
     setSaved(null);
@@ -113,6 +153,7 @@ export function ImportClient() {
         return;
       }
       setTrades(result.trades);
+      setFacts(result.facts);
       setAccounts(result.accounts);
       setSuggestion(result.account);
       if (result.account.kind === "existing") {
@@ -122,14 +163,12 @@ export function ImportClient() {
         setAccountChoice("new");
         setDraft({ name, number, broker, currency });
       }
-      const extra = [
-        result.invalid ? `${result.invalid} baris tidak lengkap dilewati.` : "",
-        result.note ?? "",
-      ].filter(Boolean);
+      // Skipped rows are listed in the quality summary; only the AI's own remark goes here.
       if (result.trades.length === 0) {
+        const extra = [result.invalid ? `${result.invalid} baris tidak lengkap dilewati.` : "", result.note ?? ""].filter(Boolean);
         setMessage({ tone: "error", text: ["Tidak ada trade tertutup yang terbaca.", ...extra].join(" ") });
-      } else if (extra.length) {
-        setMessage({ tone: "info", text: extra.join(" ") });
+      } else if (result.note) {
+        setMessage({ tone: "info", text: result.note });
       }
     });
   }
@@ -137,6 +176,7 @@ export function ImportClient() {
   function save() {
     if (!trades || !preview) return;
     const keep = new Set(preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f)));
+    const qualityAtSave = quality;
     startSaving(async () => {
       let account: { id: string } | { new: NewAccountDraft } = accountChoice === "new" ? { new: draft } : { id: accountChoice };
       let inserted = 0;
@@ -164,7 +204,7 @@ export function ImportClient() {
         setProgress({ done: Math.min(inserted + duplicates, keep.size), total: keep.size });
       }
       setProgress(null);
-      setSaved({ ok: true, inserted, duplicates, accountId });
+      setSaved({ ok: true, inserted, duplicates, accountId, quality: qualityAtSave });
       setTrades(null);
       setPicked([]);
       setReport("");
@@ -190,8 +230,8 @@ export function ImportClient() {
         detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
         symbols: [...new Set(valid.map((t) => t.symbol))],
       });
-      const note = statementNote(statement);
-      return { ok: true, trades: valid, invalid: statement.trades.length - valid.length, note, account, accounts };
+      const invalid = statement.trades.length - valid.length;
+      return { ok: true, trades: valid, invalid, note: null, account, accounts, facts: factsFromStatement(statement, invalid) };
     }
     if (text.length > MAX_REPORT_CHARS) {
       return { ok: false, error: "Format laporan tidak dikenali. Pakai laporan History dari MT5 (Positions atau Deals)." };
@@ -275,6 +315,7 @@ export function ImportClient() {
           <p className="text-sm">
             <span className="font-semibold text-profit">{saved.inserted} trade tersimpan.</span>
             {saved.duplicates > 0 && <span className="text-muted"> {saved.duplicates} sudah ada sebelumnya, dilewati.</span>}
+            {saved.quality && <span className="text-muted"> {savedQualityText(saved.quality)}</span>}
           </p>
           <Link href={`/?akun=${saved.accountId}`} className="btn-ghost text-sm">
             Lihat dashboard
@@ -306,6 +347,7 @@ export function ImportClient() {
             draft={draft}
             onDraft={setDraft}
           />
+          {quality && <ImportQualityCard quality={quality} duplicates={duplicates} screenshot={mode === "screenshot"} />}
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead className="text-left text-xs uppercase tracking-wide text-muted">
@@ -364,16 +406,21 @@ export function ImportClient() {
               Menampilkan {PREVIEW_LIMIT} dari {preview.rows.length} trade. Semua trade yang tidak dihapus centangnya ikut disimpan.
             </p>
           )}
-          {preview.rejected.length > 0 && (
-            <p className="border-t border-border px-4 py-3 text-sm text-warn">
-              {preview.rejected.length} trade tidak bisa dipakai:{" "}
-              {preview.rejected.map((r) => `${r.trade.symbol} (${r.reason})`).join(", ")}
-            </p>
-          )}
         </section>
       )}
     </div>
   );
+}
+
+/** One line about what was left out, for the saved message. */
+function savedQualityText(q: ImportQuality) {
+  const skipped = q.skipped.reduce((s, l) => s + l.count, 0);
+  return [
+    skipped ? `${skipped} dilewati saat dibaca.` : "",
+    q.total ? (q.total.matches ? "Total cocok dengan laporan." : `Total beda ${formatSigned(q.total.diff)} dari laporan.`) : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** Reads XLSX, HTML, CSV or TXT reports from MT5 PC in the browser and returns table text. */

@@ -24,6 +24,8 @@ export type StatementResult = {
   accountNumber: string | null;
   /** Broker name from the header, e.g. "HF Markets". */
   broker: string | null;
+  /** Result the report prints: "Total Net Profit:" (MT5 PC) or "Closed P/L:" (daily statements). */
+  reportedNet: number | null;
 };
 
 function readHeader(text: string, lines: string[]) {
@@ -36,7 +38,20 @@ function readHeader(text: string, lines: string[]) {
   const broker = brokerRaw
     ? brokerRaw.replace(/\(.*?\)/g, "").replace(/\b(Ltd|Limited|LLC|Inc|Pty|Group)\b\.?/gi, "").replace(/\s+/g, " ").trim() || null
     : null;
-  return { currency, accountNumber, broker };
+  return { currency, accountNumber, broker, reportedNet: readReportedNet(lines) };
+}
+
+/** The total a report prints for its closed trades, used to check nothing was missed. */
+function readReportedNet(lines: string[]): number | null {
+  for (const line of lines) {
+    const match = line.match(/(?:^|\t)\s*(?:Total Net Profit|Closed (?:Trade )?P\/L)\s*:\s*(.*)$/i);
+    if (!match) continue;
+    // The value is the next cell; pasted text may use spaces instead of tabs.
+    const value = match[1].split("\t").map((c) => c.trim()).find(Boolean)?.match(/^-?\d[\d\s\u00a0]*(?:\.\d+)?/)?.[0];
+    const n = num(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
 }
 
 type Side = "buy" | "sell";
@@ -393,19 +408,4 @@ export function parseStatement(text: string): StatementResult | null {
   }
 
   return null;
-}
-
-/** What the user should know about rows the parser skipped or could not fully read. */
-export function statementNote(statement: StatementResult): string | null {
-  const notes: string[] = [];
-  if (statement.unmatched) {
-    notes.push(`${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`);
-  }
-  if (statement.unsupported) {
-    notes.push(`${statement.unsupported} deal "in/out" (pembalikan posisi di akun netting) belum bisa dibaca dan dilewati, jadi total P&L bisa sedikit beda dari laporan.`);
-  }
-  if (statement.format === "deals" && statement.trades.length) {
-    notes.push("Laporan Deals tidak menampilkan stop loss, jadi trade ini tidak dinilai soal SL. Pakai laporan Positions kalau ingin SL ikut dicek.");
-  }
-  return notes.length ? notes.join(" ") : null;
 }

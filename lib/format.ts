@@ -84,6 +84,13 @@ export function formatDateTime(iso: string | null | undefined) {
   return iso ? dateTime.format(new Date(iso)) : "–";
 }
 
+const timeFormat = new Intl.DateTimeFormat("id-ID", { timeZone: APP_TIME_ZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+/** "21:58" in WIB (for MT5 imports this shows the broker's server clock). */
+export function formatTime(iso: string) {
+  return timeFormat.format(new Date(iso)).replace(".", ":");
+}
+
 const dayFormat = new Intl.DateTimeFormat("en-CA", {
   timeZone: APP_TIME_ZONE,
   year: "numeric",

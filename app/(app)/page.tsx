@@ -5,7 +5,8 @@ import { EmotionInsight } from "@/components/emotion-insight";
 import { EquityChart } from "@/components/equity-chart";
 import { PnlCalendar } from "@/components/pnl-calendar";
 import { labelEmotions, summarizeEmotions } from "@/lib/analytics/psychology";
-import { computeKpis, dailyPnl, equityCurve } from "@/lib/analytics/stats";
+import { calendarMonth } from "@/lib/analytics/calendar";
+import { computeKpis, equityCurve } from "@/lib/analytics/stats";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { AdvicePanel } from "@/components/advice-panel";
 import { ReviewSection } from "@/components/review-section";
@@ -56,7 +57,7 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
     dayOf: dayKey,
     hourOf: hourOfDay,
   });
-  const days = dailyPnl(closed, dayKey);
+  const days = calendarMonth(labeled, month, dayKey);
 
   const pf = kpis.profitFactor === Infinity ? "∞" : formatNumber(kpis.profitFactor);
   const cards = [

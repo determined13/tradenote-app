@@ -44,6 +44,8 @@ export type ImportResult = {
   rows: ImportRow[];
   /** Trades that could not be used, with the reason in Indonesian. */
   rejected: { trade: ExtractedTrade; reason: string }[];
+  /** The same trade read twice (overlapping screenshots), kept once. */
+  merged: number;
 };
 
 /** "2024.11.05 14:23:11" or "2024-11-05 14:23" → ISO string in WIB. */
@@ -88,6 +90,7 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
   const rows: ImportRow[] = [];
   const rejected: ImportResult["rejected"] = [];
   const seen = new Set<string>();
+  let merged = 0;
   // How many identical-looking trades each screenshot has shown so far.
   const perImage = new Map<string, number>();
 
@@ -110,7 +113,10 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
     const occurrence = trade.ticket ? 0 : (perImage.get(imageKey) ?? 0);
     perImage.set(imageKey, occurrence + 1);
     const fingerprint = importFingerprint(trade, closedAt, occurrence);
-    if (seen.has(fingerprint)) continue;
+    if (seen.has(fingerprint)) {
+      merged++;
+      continue;
+    }
     seen.add(fingerprint);
 
     // Commission is always a cost, whichever sign the report uses.
@@ -141,5 +147,5 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
     });
   }
 
-  return { rows, rejected };
+  return { rows, rejected, merged };
 }

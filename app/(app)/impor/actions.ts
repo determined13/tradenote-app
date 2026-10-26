@@ -16,10 +16,11 @@ import {
 } from "@/lib/import/accounts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
-import { parseStatement, statementNote } from "@/lib/import/statement";
+import { factsFromStatement, type SourceFacts } from "@/lib/import/quality";
+import { parseStatement } from "@/lib/import/statement";
 
 export type ReadResult =
-  | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[] } & Omit<ExtractResult, "detected">)
+  | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[]; facts: SourceFacts } & Omit<ExtractResult, "detected">)
   | { ok: false; error: string };
 
 const AI_ERROR = "AI gagal membaca data. Coba lagi, atau kirim screenshot yang lebih jelas.";
@@ -48,10 +49,19 @@ async function suggestFor(detected: DetectedAccount, symbols: string[]) {
 }
 
 /** Adds the suggested account to a successful read. */
-async function withAccount(result: ExtractResult): Promise<ReadResult> {
+async function withAccount(result: ExtractResult, facts: SourceFacts): Promise<ReadResult> {
   const { account, accounts } = await suggestFor(result.detected, result.trades.map((t) => t.symbol));
-  return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts };
+  return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts, facts };
 }
+
+/** Facts for a read where only the AI saw the source. */
+const aiFacts = (kind: SourceFacts["kind"], invalid: number): SourceFacts => ({
+  kind,
+  invalid,
+  unmatched: 0,
+  unsupported: 0,
+  reportedNet: null,
+});
 
 const suggestInput = z.object({
   detected: z.object({
@@ -90,7 +100,8 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
         base64: Buffer.from(await file.arrayBuffer()).toString("base64"),
       })),
     );
-    return await withAccount(await extractFromScreenshots(images));
+    const result = await extractFromScreenshots(images);
+    return await withAccount(result, aiFacts("screenshot", result.invalid));
   } catch (error) {
     console.error("Screenshot extraction failed", error);
     return { ok: false, error: aiError(error) };
@@ -111,24 +122,73 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
       const parsed = extractedTradeSchema.safeParse(t);
       return parsed.success ? [parsed.data] : [];
     });
-    const note = statementNote(statement);
-    return withAccount({
-      trades,
-      invalid: statement.trades.length - trades.length,
-      note,
-      detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
-    });
+    const invalid = statement.trades.length - trades.length;
+    return withAccount(
+      {
+        trades,
+        invalid,
+        note: null,
+        detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
+      },
+      factsFromStatement(statement, invalid),
+    );
   }
 
   if (report.length > MAX_REPORT_CHARS) {
     return { ok: false, error: "Format laporan tidak dikenali dan terlalu panjang untuk AI. Pecah jadi beberapa bagian." };
   }
   try {
-    return await withAccount(await extractFromReport(report));
+    const result = await extractFromReport(report);
+    return await withAccount(result, aiFacts("ai_report", result.invalid));
   } catch (error) {
     console.error("Report extraction failed", error);
     return { ok: false, error: aiError(error) };
   }
+}
+
+const duplicateInput = z.object({
+  accountId: z.uuid(),
+  fingerprints: z.array(z.string().max(160)).max(50000),
+  /** Close time range of the import, to read only the trades that can overlap. */
+  from: z.iso.datetime({ offset: true }),
+  to: z.iso.datetime({ offset: true }),
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * How many of these trades are already saved in the account, so the preview
+ * can say so before saving. Returns null when it could not check.
+ */
+export async function hitungDuplikat(input: z.input<typeof duplicateInput>): Promise<number | null> {
+  const { supabase } = await requireUser();
+  const parsed = duplicateInput.safeParse(input);
+  if (!parsed.success) return null;
+  const { accountId, fingerprints, from, to } = parsed.data;
+  const wanted = new Set(fingerprints);
+  // A day of margin either side: the same position can carry a slightly different close time per report.
+  const start = new Date(Date.parse(from) - DAY_MS).toISOString();
+  const end = new Date(Date.parse(to) + DAY_MS).toISOString();
+
+  const PAGE = 1000; // PostgREST returns at most 1000 rows per request
+  let found = 0;
+  for (let page = 0; page < 200; page++) {
+    const { data, error } = await supabase
+      .from("trades")
+      .select("import_fingerprint")
+      .eq("account_id", accountId)
+      .gte("closed_at", start)
+      .lte("closed_at", end)
+      .order("id")
+      .range(page * PAGE, page * PAGE + PAGE - 1);
+    if (error) {
+      console.error("Duplicate check failed", error);
+      return null;
+    }
+    for (const row of data) if (row.import_fingerprint && wanted.has(row.import_fingerprint)) found++;
+    if (data.length < PAGE) break;
+  }
+  return found;
 }
 
 const saveInput = z.object({

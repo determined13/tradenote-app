@@ -6,7 +6,7 @@ import { overlotThreshold } from "@/lib/analytics/insights";
 import { labelEmotions } from "@/lib/analytics/psychology";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { getSelectedAccount } from "@/lib/data";
-import { formatDateTime, formatMoney, formatNumber, pnlColor } from "@/lib/format";
+import { dayKey, formatDateTime, formatMoney, formatNumber, pnlColor } from "@/lib/format";
 import { Trash2 } from "lucide-react";
 import { hapusTrade } from "./actions";
 import { BulkDeleteForm } from "./bulk-delete";
@@ -33,7 +33,9 @@ export default function TradesPage({ searchParams }: PageProps<"/trades">) {
 }
 
 async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchParams">) {
-  const { akun, hal } = await searchParams;
+  const { akun, hal, tanggal } = await searchParams;
+  // ?tanggal=YYYY-MM-DD shows the trades closed that day (linked from the P&L calendar).
+  const day = typeof tanggal === "string" && /^\d{4}-\d{2}-\d{2}$/.test(tanggal) ? tanggal : null;
   const { accounts, account, trades } = await getSelectedAccount(akun);
   const closed = trades.filter((t) => t.status === "closed");
   const switcher = <AccountSwitcher accounts={accounts} currentId={account?.id ?? null} basePath="/trades" />;
@@ -52,16 +54,34 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
     );
   }
 
-  const labeled = labelEmotions(closed).reverse(); // newest first
+  // Labels need the whole history, so filter by day after labelling.
+  const all = labelEmotions(closed).reverse(); // newest first
+  const labeled = day ? all.filter((t) => t.closed_at && dayKey(t.closed_at) === day) : all;
   const overlot = overlotThreshold(closed);
   const pages = Math.max(1, Math.ceil(labeled.length / PAGE_SIZE));
   const page = Math.min(pages, Math.max(1, Number(typeof hal === "string" ? hal : 1) || 1));
   const shown = labeled.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  const pageHref = (p: number) => `/trades?akun=${account.id}&hal=${p}`;
+  const pageHref = (p: number) => `/trades?akun=${account.id}${day ? `&tanggal=${day}` : ""}&hal=${p}`;
+  const dayLabel = day
+    ? new Intl.DateTimeFormat("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }).format(
+        new Date(`${day}T00:00:00Z`),
+      )
+    : null;
 
   return (
     <>
       {switcher}
+      {day && (
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+          <span>
+            Trade yang ditutup <span className="font-medium capitalize">{dayLabel}</span>:{" "}
+            <span className="num">{labeled.length}</span>
+          </span>
+          <Link href={`/trades?akun=${account.id}`} className="text-accent hover:underline">
+            Tampilkan semua tanggal
+          </Link>
+        </p>
+      )}
       <BulkDeleteForm total={shown.length}>
         <div className="card overflow-x-auto">
           <table className="w-full min-w-[860px] text-sm">
