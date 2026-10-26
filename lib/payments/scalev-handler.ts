@@ -2,7 +2,7 @@ import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/lib/types/database";
-import { grantLicense, revokeLicense, RetryLaterError, type GrantInput } from "./licenses";
+import { grantLicense, RetryLaterError, type GrantInput } from "./licenses";
 import {
   allowedVariants,
   buyerEmail,
@@ -20,7 +20,6 @@ export const SCALEV_SOURCE = "scalev";
 export type ScalevDeps = {
   findOrderSnapshot: (orderId: string) => Promise<ScalevOrder | null>;
   grant: (input: GrantInput) => Promise<string>;
-  revoke: (orderId: string) => Promise<string>;
   allowedVariants: string[];
 };
 
@@ -40,7 +39,6 @@ export function scalevDeps(admin: SupabaseClient<Database>): ScalevDeps {
       return parsed.success ? parsed.data.data : null;
     },
     grant: (input) => grantLicense(admin, input),
-    revoke: (orderId) => revokeLicense(admin, SCALEV_SOURCE, orderId),
     allowedVariants: allowedVariants(),
   };
 }
@@ -82,7 +80,10 @@ export async function handleScalevEvent(event: ScalevEvent, deps: ScalevDeps): P
     }
 
     case "payment.failed":
-      return deps.revoke(order.id);
+      // "conflict" is not a refund, and a later paid event must not be undone by
+      // it. Recorded in payment_events for the admin; revoke manually if needed.
+      console.warn(`Scalev order ${order.order_id ?? order.id}: payment conflict, license unchanged`);
+      return "payment_conflict_recorded";
 
     default:
       return `ignored_event_${event.event}`;

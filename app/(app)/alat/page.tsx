@@ -40,8 +40,10 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
   const today = dayKey(new Date());
 
   const closed = trades.filter((t) => t.status === "closed");
-  const todays = closed.filter((t) => t.closed_at && dayKey(t.closed_at) === today);
-  const todayPnl = Math.round(todays.reduce((s, t) => s + (t.pnl ?? 0), 0) * 100) / 100;
+  // P&L belongs to the day a trade closed; the trade limit counts entries made today.
+  const closedToday = closed.filter((t) => t.closed_at && dayKey(t.closed_at) === today);
+  const todayPnl = Math.round(closedToday.reduce((s, t) => s + (t.pnl ?? 0), 0) * 100) / 100;
+  const enteredToday = trades.filter((t) => dayKey(t.opened_at) === today).length;
   const labeled = labelEmotions(closed);
   const revengeToday = labeled.filter((t) => t.emotion === "REVENGE TRADING" && dayKey(t.opened_at) === today).length;
   const overlot = overlotThreshold(closed);
@@ -61,7 +63,7 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
   );
 
   const lossHit = maxDailyLoss != null && todayPnl <= -maxDailyLoss;
-  const countHit = settings.max_trades_per_day != null && todays.length >= settings.max_trades_per_day;
+  const countHit = settings.max_trades_per_day != null && enteredToday >= settings.max_trades_per_day;
   const stop = lossHit || countHit;
 
   const netPnl = closed.reduce((s, t) => s + (t.pnl ?? 0), 0);
@@ -73,7 +75,7 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
     maxDailyLoss,
     maxTradesPerDay: settings.max_trades_per_day,
     todayPnl,
-    todayTrades: todays.length,
+    todayTrades: enteredToday,
     lastClosed: last ? { pnl: last.pnl ?? 0, closedAtMs: Date.parse(last.closed_at!), quantity: last.quantity } : null,
     overlotThreshold: overlot,
   };
@@ -106,12 +108,13 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
                 bad={lossHit}
               />
               <Rule
-                label="Trade hari ini"
-                value={String(todays.length)}
+                label="Entry hari ini"
+                value={String(enteredToday)}
                 limit={settings.max_trades_per_day != null ? `maks ${settings.max_trades_per_day}` : null}
                 bad={countHit}
               />
             </dl>
+            <p className="text-xs text-muted">Dihitung dari trade yang sudah diimpor. Impor trade terbaru supaya angkanya akurat.</p>
             {(maxDailyLoss == null || settings.max_trades_per_day == null) && (
               <p className="text-xs text-muted">
                 Atur batas rugi harian dan jumlah trade maksimal di{" "}

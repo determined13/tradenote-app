@@ -41,8 +41,8 @@ export function AdvicePanel({ insights }: { insights: Insight[] }) {
       )}
 
       <p className="text-xs text-muted">
-        Dihitung otomatis dari riwayat trade akun ini untuk membantu disiplin dan manajemen risiko. Bukan rekomendasi
-        beli/jual atau nasihat investasi.
+        Dihitung otomatis dari riwayat trade akun ini untuk membantu disiplin dan manajemen risiko. Label emosi adalah
+        indikasi pola perilaku, bukan diagnosis. Bukan rekomendasi beli/jual atau nasihat investasi.
       </p>
     </section>
   );

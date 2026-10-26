@@ -143,7 +143,7 @@ describe("new rules from the report reviews", () => {
   it("warns when most positions have no stop loss", () => {
     const naked = calm(12, (i) => (i % 2 ? 5 : -12)).map((t) => ({ ...t, sl: null }));
     const insight = buildInsights(make([...naked, ...calm(3, () => 5, "GBPUSD")]), opts).find((i) => i.id === "no-sl")!;
-    expect(insight.finding).toContain("80% posisi (12) tidak punya stop loss tercatat");
+    expect(insight.finding).toContain("80% posisi (12) tidak punya stop loss");
     expect(insight.tone).toBe("danger");
   });
 

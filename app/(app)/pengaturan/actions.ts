@@ -76,7 +76,7 @@ export async function simpanAkun(_prev: SettingsState, formData: FormData): Prom
     : await supabase.from("trading_accounts").insert(fields);
   if (error) {
     console.error("Saving trading account failed", error);
-    return { error: error.code === "23505" ? "Nomor akun itu sudah dipakai akun lain." : "Gagal menyimpan akun. Coba lagi." };
+    return { error: error.code === "23505" ? "Nomor akun itu sudah dipakai akun lain di broker yang sama." : "Gagal menyimpan akun. Coba lagi." };
   }
 
   revalidatePath("/", "layout");

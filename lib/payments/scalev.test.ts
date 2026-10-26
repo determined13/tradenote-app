@@ -43,7 +43,6 @@ function deps(overrides: Partial<ScalevDeps> = {}): ScalevDeps & { grant: Return
   return {
     findOrderSnapshot: vi.fn().mockResolvedValue(orderCreated.data),
     grant: vi.fn().mockResolvedValue("license_created_email_sent"),
-    revoke: vi.fn().mockResolvedValue("license_revoked"),
     allowedVariants: ["variant_TRADENOTE"],
     ...overrides,
   } as ScalevDeps & { grant: ReturnType<typeof vi.fn> };
@@ -123,10 +122,15 @@ describe("handleScalevEvent", () => {
     expect(noEmail.grant).not.toHaveBeenCalled();
   });
 
-  it("revokes on payment.failed and stores order.created", async () => {
+  it("records payment.failed without revoking, so a later payment keeps access (audit #4)", async () => {
     const d = deps();
-    expect(await handleScalevEvent({ ...paymentReceived({ payment_status: "conflict" }), event: "payment.failed" }, d)).toBe("license_revoked");
-    expect(d.revoke).toHaveBeenCalledWith(orderCreated.data.id);
+    const failed = { ...paymentReceived({ payment_status: "conflict" }), event: "payment.failed" };
+    expect(await handleScalevEvent(failed, d)).toBe("payment_conflict_recorded");
+    // received → failed → received: the buyer still gets (and keeps) the license.
+    await handleScalevEvent(paymentReceived(), d);
+    await handleScalevEvent(failed, d);
+    await handleScalevEvent(paymentReceived({ payment_status: "settled" }), d);
+    expect(d.grant).toHaveBeenCalledTimes(2);
     expect(await handleScalevEvent(orderCreated, d)).toBe("order_snapshot_saved");
   });
 });

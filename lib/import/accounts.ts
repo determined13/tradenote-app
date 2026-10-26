@@ -12,7 +12,14 @@ export type AccountRef = {
   name: string;
   currency: AccountCurrency;
   account_number: string | null;
+  broker?: string | null;
 };
+
+/** Same broker, ignoring case and spacing. Two different known brokers never match. */
+export function sameBrokerName(a: string | null | undefined, b: string | null | undefined): boolean {
+  const norm = (x: string | null | undefined) => (x ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return norm(a) === norm(b);
+}
 
 /** What the report or screenshot says about its account. */
 export type DetectedAccount = {
@@ -59,9 +66,14 @@ export function suggestAccount(input: {
   const { accounts, detected, symbols, symbolsByAccount, lastUsedAccountId } = input;
   const currency = detected.currency ?? currencyFromSymbols(symbols);
 
-  // 1. The report names the account.
+  // 1. The report names the account. The same login at another broker is another account;
+  //    an account saved without a broker still matches by number.
   if (detected.number) {
-    const match = accounts.find((a) => a.account_number === detected.number);
+    const match = accounts.find(
+      (a) =>
+        a.account_number === detected.number &&
+        (!a.broker || !detected.broker || sameBrokerName(a.broker, detected.broker)),
+    );
     if (match) return { kind: "existing", accountId: match.id, reason: `Nomor akun ${detected.number} dari laporan` };
     return {
       kind: "new",

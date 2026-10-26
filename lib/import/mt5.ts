@@ -30,6 +30,8 @@ export const extractedTradeSchema = z.object({
     .transform((v) => (v == null ? null : (String(v).match(/\d{3,}/)?.[0] ?? null))),
   stop_loss: nullableNumber,
   take_profit: nullableNumber,
+  /** Which screenshot (1, 2, …) the trade was read from, when there are several. */
+  image: z.number().int().positive().nullable().optional().transform((v) => v ?? null),
   /** Why MT5 closed the position, when the report says so. */
   close_reason: z.enum(["stop-out", "sl", "tp"]).nullable().optional().transform((v) => v ?? null),
 });
@@ -69,16 +71,25 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 /** MT5 shows 0.00 for a stop loss or take profit that was not set. */
 const positiveOrNull = (n: number | null) => (n && n > 0 ? n : null);
 
-export function importFingerprint(t: ExtractedTrade, closedAt: string): string {
+/**
+ * Identity of an imported trade, so re-imports are skipped.
+ * - With a ticket: the MT5 position ID ("T:…"), the same in Positions and Deals reports.
+ * - Without one (screenshots): the trade's numbers to the second, plus `occurrence`
+ *   (0, 1, …) to keep identical-looking trades in the same screenshot apart.
+ */
+export function importFingerprint(t: ExtractedTrade, closedAt: string, occurrence = 0): string {
   if (t.ticket) return `T:${t.ticket}`;
-  const minute = closedAt.slice(0, 16);
-  return ["S", t.symbol.toUpperCase(), t.side, t.volume, t.open_price, t.close_price, minute, t.profit].join("|");
+  const second = closedAt.slice(0, 19);
+  const base = ["S", t.symbol.toUpperCase(), t.side, t.volume, t.open_price, t.close_price, second, t.profit].join("|");
+  return occurrence ? `${base}#${occurrence}` : base;
 }
 
 export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): ImportResult {
   const rows: ImportRow[] = [];
   const rejected: ImportResult["rejected"] = [];
   const seen = new Set<string>();
+  // How many identical-looking trades each screenshot has shown so far.
+  const perImage = new Map<string, number>();
 
   for (const trade of trades) {
     const closedAt = parseMt5Time(trade.close_time);
@@ -92,8 +103,14 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
       continue;
     }
 
-    const fingerprint = importFingerprint(trade, closedAt);
-    if (seen.has(fingerprint)) continue; // same trade in two screenshots
+    // Identical trades in the same screenshot are different trades; the same
+    // trade seen in two overlapping screenshots gets the same fingerprint.
+    const base = importFingerprint(trade, closedAt);
+    const imageKey = `${trade.image ?? 0}|${base}`;
+    const occurrence = trade.ticket ? 0 : (perImage.get(imageKey) ?? 0);
+    perImage.set(imageKey, occurrence + 1);
+    const fingerprint = importFingerprint(trade, closedAt, occurrence);
+    if (seen.has(fingerprint)) continue;
     seen.add(fingerprint);
 
     // Commission is always a cost, whichever sign the report uses.
@@ -116,8 +133,9 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
       opened_at: openedAt,
       closed_at: closedAt,
       ticket: trade.ticket,
-      // Close reasons are kept as tags, e.g. "stop-out" for a margin stop-out.
-      tags: trade.close_reason ? [trade.close_reason] : [],
+      // Close reasons are kept as tags ("stop-out" for a margin stop-out), and
+      // "sl-unknown" when the source does not show stop losses at all.
+      tags: [...(trade.close_reason ? [trade.close_reason] : []), ...(trade.stop_loss == null ? ["sl-unknown"] : [])],
       source,
       import_fingerprint: fingerprint,
     });

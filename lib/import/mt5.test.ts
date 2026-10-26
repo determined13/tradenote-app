@@ -77,11 +77,23 @@ describe("toTradeRows", () => {
     expect(rows[0].opened_at).toBe(rows[0].closed_at);
   });
 
-  it("keeps one copy of a trade seen in two screenshots", () => {
+  it("keeps one copy of a trade seen in two screenshots, but not of twins in one (audit #6)", () => {
     const noTicket = { ...base, ticket: null };
-    const { rows } = toTradeRows([base, base, noTicket, { ...noTicket }], "screenshot");
-    expect(rows).toHaveLength(2);
-    expect(rows[1].import_fingerprint).toMatch(/^S\|XAUUSD\|sell\|0\.02\|2650\.5\|2645\.3\|2024-11-05T14:23\|10\.4$/);
+    // Same ticketed trade twice, and the same unticketed trade in screenshots 1 and 2.
+    const overlap = toTradeRows([base, base, { ...noTicket, image: 1 }, { ...noTicket, image: 2 }], "screenshot");
+    expect(overlap.rows).toHaveLength(2);
+    expect(overlap.rows[1].import_fingerprint).toBe("S|XAUUSD|sell|0.02|2650.5|2645.3|2024-11-05T14:23:11|10.4");
+    // Two identical-looking trades in the same screenshot are two trades.
+    const twins = toTradeRows([{ ...noTicket, image: 1 }, { ...noTicket, image: 1 }], "screenshot");
+    expect(twins.rows.map((r) => r.import_fingerprint)).toEqual([
+      "S|XAUUSD|sell|0.02|2650.5|2645.3|2024-11-05T14:23:11|10.4",
+      "S|XAUUSD|sell|0.02|2650.5|2645.3|2024-11-05T14:23:11|10.4#1",
+    ]);
+  });
+
+  it("tags trades whose source does not show a stop loss (audit #11)", () => {
+    expect(toTradeRows([{ ...base, stop_loss: null }], "broker_report").rows[0].tags).toEqual(["sl-unknown"]);
+    expect(toTradeRows([{ ...base, stop_loss: 0 }], "broker_report").rows[0]).toMatchObject({ stop_loss: null, tags: [] });
   });
 
   it("rejects trades with unreadable or impossible times", () => {

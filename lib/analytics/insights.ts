@@ -306,7 +306,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
       tone: coverage.withoutNet < 0 && coverage.share >= 0.5 ? "danger" : "warn",
       rule: "Pasang stop loss sebelum menekan buy/sell",
       title: "Banyak posisi tanpa stop loss",
-      finding: `${formatPercent(coverage.share, 0)} posisi (${coverage.without}) tidak punya stop loss tercatat, hasilnya ${money(coverage.withoutNet)}. Posisi yang ber-SL: ${money(coverage.withNet)}.`,
+      finding: `${formatPercent(coverage.share, 0)} posisi (${coverage.without}) tidak punya stop loss, hasilnya ${money(coverage.withoutNet)}. Posisi yang ber-SL: ${money(coverage.withNet)}.${coverage.unknown ? ` ${coverage.unknown} posisi lain tidak dihitung karena laporannya tidak menampilkan SL.` : ""}`,
       advice:
         "Tentukan dan pasang SL sebelum entry, lalu jangan digeser menjauh. Laporan MT5 hanya menyimpan SL terakhir, jadi SL yang dihapus sebelum posisi ditutup tercatat kosong.",
       impact: Math.max(0, -coverage.withoutNet) * 0.5,

@@ -51,7 +51,7 @@ export function EmotionInsight({ summary, currency }: { summary: EmotionSummary[
       </ul>
 
       <p className="text-xs text-muted">
-        Dideteksi otomatis dari waktu dan lot: revenge = masuk ≤{EMOTION_RULES.revengeWindowMinutes} menit setelah rugi
+        Label ini indikasi pola perilaku dari waktu dan lot, bukan penilaian kondisi emosimu: revenge = masuk ≤{EMOTION_RULES.revengeWindowMinutes} menit setelah rugi
         dengan lot ≥{EMOTION_RULES.revengeLotMultiplier}×; layering = menumpuk posisi searah atau entry ulang ≤
         {EMOTION_RULES.layeringWindowMinutes} menit.
       </p>

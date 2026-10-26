@@ -1,6 +1,6 @@
 "use client";
 
-import { OctagonX, ShieldCheck, TriangleAlert } from "lucide-react";
+import { CircleHelp, OctagonX, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { INSTRUMENTS } from "@/lib/analytics/lot-size";
 import { checkPlan, type Verdict } from "@/lib/analytics/plan-check";
@@ -22,10 +22,11 @@ export type PlanContext = {
 const VERDICT = {
   ok: { icon: ShieldCheck, text: "Sesuai aturanmu", style: "border-profit/40 bg-profit/10 text-profit" },
   warn: { icon: TriangleAlert, text: "Hati-hati: ada yang perlu disesuaikan", style: "border-warn/40 bg-warn/10 text-warn" },
+  unknown: { icon: CircleHelp, text: "Belum bisa dinilai: lengkapi datanya dulu", style: "border-accent/40 bg-accent/10 text-accent" },
   stop: { icon: OctagonX, text: "Jangan entry dulu", style: "border-loss/40 bg-loss/10 text-loss" },
 } as const;
 
-const DOT: Record<Verdict, string> = { ok: "bg-profit", warn: "bg-warn", stop: "bg-loss" };
+const DOT: Record<Verdict, string> = { ok: "bg-profit", warn: "bg-warn", unknown: "bg-accent", stop: "bg-loss" };
 
 /** Checks a planned entry from three angles before the trader presses buy or sell. */
 export function PlanCheck({ context }: { context: PlanContext }) {

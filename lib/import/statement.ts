@@ -16,6 +16,8 @@ export type StatementResult = {
   trades: ExtractedTrade[];
   /** Closes that could not be matched to an open (opened before the report). */
   unmatched: number;
+  /** Deals of a kind not rebuilt yet (netting reversals "in/out"). */
+  unsupported: number;
   /** Account currency printed in the report header, e.g. "USC". */
   currency: string | null;
   /** Account number from the header ("A/C No: 223021903" or "Account: 223021903"). */
@@ -147,12 +149,14 @@ function parsePositions(lines: string[], headerIndex: number, reasons = new Map<
       swap: num(r[c.swap]) || 0,
       commission: num(r[c.commission]) || 0,
       ticket: r[c.ticket] || null,
-      stop_loss: num(r[c.sl]) || null,
+      // An empty S/L cell means no stop loss (0); without the column it is unknown (null).
+      stop_loss: c.sl >= 0 ? num(r[c.sl]) || 0 : null,
       take_profit: num(r[c.tp]) || null,
       close_reason:
         reasons.get(`${r[c.symbol]}|${r[c.closeTime]}|${num(r[c.closePrice])}`) ??
         reasons.get(`${r[c.symbol]}|${r[c.closeTime]}`) ??
         null,
+      image: null,
     };
     if (trade.symbol && trade.volume > 0 && trade.open_price > 0 && trade.close_price > 0 && Number.isFinite(trade.profit)) {
       trades.push(trade);
@@ -164,31 +168,62 @@ function parsePositions(lines: string[], headerIndex: number, reasons = new Map<
 type Deal = {
   time: string;
   ticket: string | null;
+  /** The order that created the deal. For an opening deal this is the position ID. */
+  order: string | null;
   symbol: string;
   side: Side;
   volume: number;
   price: number;
-  entry: string;
-  commission: number;
+  entry: "in" | "out" | "reversal" | "other";
+  /** Commission + fee (both are costs). */
+  costs: number;
   swap: number;
   profit: number;
   comment: string;
 };
 
+type OpenDeal = Deal & { left: number; positionId: string | null };
+
+/** A position rebuilt from its deals; partial closes are merged, like the Positions table. */
+type Rebuilt = {
+  symbol: string;
+  side: Side;
+  volume: number;
+  openValue: number; // Σ open price × volume
+  closeValue: number; // Σ close price × volume
+  openTime: string;
+  closeTime: string;
+  profit: number;
+  swap: number;
+  costs: number;
+  ticket: string | null;
+  reason: CloseReason | null;
+};
+
 // Contract sizes tried when matching closes to opens: metals/oil, forex, crypto/indices, silver.
 const CONTRACT_SIZES = [100, 100_000, 1, 10, 1_000, 5_000, 0.1, 0.01];
 
-function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTrade[]; unmatched: number } {
+function entryKind(value: string | undefined): Deal["entry"] {
+  const v = (value ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (v === "in") return "in";
+  if (v === "out" || v === "out by") return "out"; // "out by" = close by an opposite position
+  if (v === "in/out" || v === "inout" || v === "in out") return "reversal";
+  return "other";
+}
+
+function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTrade[]; unmatched: number; unsupported: number } {
   const col = columnFinder(cellsOf(lines[headerIndex]));
   const c = {
     time: col(["time", "open time"]),
     ticket: col(["deal", "ticket"]),
+    order: col(["order"]),
     symbol: col(["symbol", "item"]),
     type: col(["type"]),
     entry: col(["entry", "direction"]),
     volume: col(["volume", "size"]),
     price: col(["price"]),
     commission: col(["commission"]),
+    fee: col(["fee"]),
     swap: col(["swap"]),
     profit: col(["profit"]),
     comment: col(["comment"]),
@@ -201,80 +236,135 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
     deals.push({
       time: r[c.time],
       ticket: r[c.ticket] || null,
+      order: c.order >= 0 ? r[c.order] || null : null,
       symbol: r[c.symbol],
       side,
       volume: num(r[c.volume]),
       price: num(r[c.price]),
-      entry: (r[c.entry] ?? "").toLowerCase(),
-      commission: num(r[c.commission]) || 0,
+      entry: entryKind(r[c.entry]),
+      costs: (num(r[c.commission]) || 0) + (c.fee >= 0 ? num(r[c.fee]) || 0 : 0),
       swap: num(r[c.swap]) || 0,
       profit: num(r[c.profit]) || 0,
       comment: c.comment >= 0 ? (r[c.comment] ?? "") : "",
     });
   }
 
-  const open: (Deal & { left: number })[] = [];
+  const open: OpenDeal[] = [];
   const contractBySymbol = new Map<string, number>();
-  const trades: ExtractedTrade[] = [];
+  const rebuilt = new Map<string, Rebuilt>();
   let unmatched = 0;
+  let unsupported = 0;
 
   for (const deal of deals) {
     if (!(deal.volume > 0 && deal.price > 0) || !deal.symbol) continue;
     if (deal.entry === "in") {
-      open.push({ ...deal, left: deal.volume });
+      open.push({ ...deal, left: deal.volume, positionId: deal.order ?? deal.ticket });
       continue;
     }
-    if (deal.entry !== "out") continue; // in/out reversals are not supported
-
-    // A close (out) of side X closes a position of the other side.
-    const candidates = open.filter(
-      (o) => o.symbol === deal.symbol && o.side !== deal.side && o.left >= deal.volume - 1e-9 && o.time <= deal.time,
-    );
-    if (!candidates.length) {
-      unmatched++;
+    if (deal.entry === "reversal") {
+      unsupported++; // a netting reversal closes and opens in one deal; not rebuilt
       continue;
     }
+    if (deal.entry !== "out") continue;
 
-    // Find the open whose price matches the entry implied by this close's profit.
-    const sizes = contractBySymbol.has(deal.symbol) ? [contractBySymbol.get(deal.symbol)!] : CONTRACT_SIZES;
-    let best: { open: (typeof candidates)[number]; size: number; error: number } | null = null;
-    for (const size of sizes) {
-      // Long closed by a sell: profit = (exit − entry) × volume × size.
-      const direction = deal.side === "sell" ? 1 : -1;
-      const impliedEntry = deal.price - (direction * deal.profit) / (deal.volume * size);
-      const tolerance = 0.011 / (deal.volume * size) + deal.price * 1e-7;
-      for (const candidate of candidates) {
-        const error = Math.abs(candidate.price - impliedEntry);
-        if (error <= tolerance && (!best || error < best.error)) best = { open: candidate, size, error };
+    // A close of side X closes positions of the other side, opened before it.
+    const candidates = open.filter((o) => o.symbol === deal.symbol && o.side !== deal.side && o.left > 1e-9 && o.time <= deal.time);
+    const whole = candidates.filter((o) => o.left >= deal.volume - 1e-9);
+
+    let parts: { open: OpenDeal; volume: number }[];
+    if (whole.length) {
+      // Find the open whose price matches the entry implied by this close's profit.
+      const sizes = contractBySymbol.has(deal.symbol) ? [contractBySymbol.get(deal.symbol)!] : CONTRACT_SIZES;
+      let best: { open: OpenDeal; size: number; error: number } | null = null;
+      for (const size of sizes) {
+        // Long closed by a sell: profit = (exit − entry) × volume × size.
+        const direction = deal.side === "sell" ? 1 : -1;
+        const impliedEntry = deal.price - (direction * deal.profit) / (deal.volume * size);
+        const tolerance = 0.011 / (deal.volume * size) + deal.price * 1e-7;
+        for (const candidate of whole) {
+          const error = Math.abs(candidate.price - impliedEntry);
+          if (error <= tolerance && (!best || error < best.error)) best = { open: candidate, size, error };
+        }
+      }
+      if (best) contractBySymbol.set(deal.symbol, best.size);
+      // No exact match (for example profit converted from another currency): oldest open of that size.
+      const match = best?.open ?? whole.find((o) => Math.abs(o.volume - deal.volume) < 1e-9) ?? whole[0];
+      parts = [{ open: match, volume: deal.volume }];
+    } else {
+      // Netting: one close for several opens (0.1 + 0.1 opened, 0.2 closed). Oldest first.
+      const available = candidates.reduce((s, o) => s + o.left, 0);
+      if (available < deal.volume - 1e-9) {
+        unmatched++;
+        continue;
+      }
+      parts = [];
+      let need = deal.volume;
+      for (const o of candidates) {
+        const take = Math.min(o.left, need);
+        parts.push({ open: o, volume: take });
+        need -= take;
+        if (need <= 1e-9) break;
       }
     }
-    // No exact match (for example profit converted from another currency): oldest open of that size.
-    const match = best?.open ?? candidates.find((o) => Math.abs(o.volume - deal.volume) < 1e-9) ?? candidates[0];
-    if (best) contractBySymbol.set(deal.symbol, best.size);
 
-    match.left -= deal.volume;
-    if (match.left <= 1e-9) open.splice(open.indexOf(match), 1);
-
-    trades.push({
+    // One rebuilt position per opening position (the first one for a netting close).
+    const first = parts[0].open;
+    const key = first.positionId ?? `${first.symbol}|${first.time}|${first.price}`;
+    const row: Rebuilt = rebuilt.get(key) ?? {
       symbol: deal.symbol,
-      side: match.side,
-      volume: deal.volume,
-      open_price: match.price,
-      close_price: deal.price,
-      open_time: match.time,
-      close_time: deal.time,
-      profit: deal.profit,
-      swap: deal.swap + (match.left <= 1e-9 ? match.swap : 0),
-      commission: deal.commission + match.commission * (deal.volume / match.volume),
-      // The close deal's ticket is unique per closed (part of a) position.
-      ticket: deal.ticket,
-      stop_loss: null,
-      take_profit: null,
-      close_reason: closeReason(deal.comment),
-    });
+      side: first.side,
+      volume: 0,
+      openValue: 0,
+      closeValue: 0,
+      openTime: first.time,
+      closeTime: deal.time,
+      profit: 0,
+      swap: 0,
+      costs: 0,
+      ticket: first.positionId,
+      reason: null,
+    };
+    for (const part of parts) {
+      const share = part.volume / part.open.volume;
+      row.openValue += part.open.price * part.volume;
+      row.costs += part.open.costs * share;
+      row.swap += part.open.swap * share;
+      if (part.open.time < row.openTime) row.openTime = part.open.time;
+      part.open.left -= part.volume;
+      if (part.open.left <= 1e-9) open.splice(open.indexOf(part.open), 1);
+    }
+    row.volume += deal.volume;
+    row.closeValue += deal.price * deal.volume;
+    if (deal.time > row.closeTime) row.closeTime = deal.time;
+    row.profit += deal.profit;
+    row.swap += deal.swap;
+    row.costs += deal.costs;
+    const reason = closeReason(deal.comment);
+    if (reason && row.reason !== "stop-out") row.reason = reason;
+    rebuilt.set(key, row);
   }
 
-  return { trades, unmatched };
+  const round = (n: number, digits: number) => Number(n.toFixed(digits));
+  const trades = [...rebuilt.values()].map((r) => ({
+    symbol: r.symbol,
+    side: r.side,
+    volume: round(r.volume, 8),
+    open_price: round(r.openValue / r.volume, 8),
+    close_price: round(r.closeValue / r.volume, 8),
+    open_time: r.openTime,
+    close_time: r.closeTime,
+    profit: round(r.profit, 2),
+    swap: round(r.swap, 2),
+    commission: round(r.costs, 2),
+    // Same identity as the Positions table: the position ID (its opening order).
+    ticket: r.ticket,
+    // Deals do not show stop losses: unknown, not "none".
+    stop_loss: null,
+    take_profit: null,
+    close_reason: r.reason,
+    image: null,
+  }));
+  return { trades, unmatched, unsupported };
 }
 
 export function parseStatement(text: string): StatementResult | null {
@@ -294,13 +384,28 @@ export function parseStatement(text: string): StatementResult | null {
     // Positions have no comment column; stop-outs are marked on the closing deals.
     const reasons = dealsHeader >= 0 ? closeReasonsFromDeals(lines, dealsHeader) : undefined;
     const trades = parsePositions(lines, positionsHeader, reasons);
-    if (trades.length) return { format: "positions", trades, unmatched: 0, ...header };
+    if (trades.length) return { format: "positions", trades, unmatched: 0, unsupported: 0, ...header };
   }
 
   if (dealsHeader >= 0) {
-    const { trades, unmatched } = parseDeals(lines, dealsHeader);
-    if (trades.length || unmatched) return { format: "deals", trades, unmatched, ...header };
+    const { trades, unmatched, unsupported } = parseDeals(lines, dealsHeader);
+    if (trades.length || unmatched || unsupported) return { format: "deals", trades, unmatched, unsupported, ...header };
   }
 
   return null;
+}
+
+/** What the user should know about rows the parser skipped or could not fully read. */
+export function statementNote(statement: StatementResult): string | null {
+  const notes: string[] = [];
+  if (statement.unmatched) {
+    notes.push(`${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`);
+  }
+  if (statement.unsupported) {
+    notes.push(`${statement.unsupported} deal "in/out" (pembalikan posisi di akun netting) belum bisa dibaca dan dilewati, jadi total P&L bisa sedikit beda dari laporan.`);
+  }
+  if (statement.format === "deals" && statement.trades.length) {
+    notes.push("Laporan Deals tidak menampilkan stop loss, jadi trade ini tidak dinilai soal SL. Pakai laporan Positions kalau ingin SL ikut dicek.");
+  }
+  return notes.length ? notes.join(" ") : null;
 }

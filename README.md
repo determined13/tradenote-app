@@ -13,6 +13,7 @@ Next.js 16 (App Router, Cache Components) · Supabase (database + login) · Gemi
    - `supabase/migrations/20261025020000_payment_events.sql`
    - `supabase/migrations/20261025030000_idr_currency.sql`
    - `supabase/migrations/20261025040000_trading_accounts.sql`
+   - `supabase/migrations/20261026000000_audit_fixes.sql`
 3. **Matikan pendaftaran publik** di Supabase → Authentication → Sign In / Providers → nonaktifkan "Allow new users to sign up". Akun pembeli dibuat otomatis oleh server saat login pertama.
 4. **Buat lisensi pertama** untuk tes:
    ```bash
@@ -27,6 +28,7 @@ Alurnya: pembeli bayar → platform mengirim webhook → server membuat license 
 ```bash
 npm run license -- add pembeli@email.com "Nama produk" --kirim   # buat key dan kirim email
 npm run license -- send pembeli@email.com                        # kirim ulang email key
+npm run license -- send-pending                                  # kirim semua key yang belum terkirim
 npm run license -- list                                          # lihat semua lisensi
 npm run license -- revoke pembeli@email.com                      # cabut akses (refund)
 npm run license -- activate pembeli@email.com                    # aktifkan lagi

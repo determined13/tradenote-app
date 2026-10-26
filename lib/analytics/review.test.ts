@@ -87,7 +87,17 @@ describe("monthly, weekly, after big days, stop loss coverage", () => {
   });
 
   it("measures stop loss coverage", () => {
-    expect(stopLossCoverage(trades)).toEqual({ share: 0.5, without: 2, withoutNet: 20, withNet: 30 });
+    expect(stopLossCoverage(trades)).toEqual({ share: 0.5, without: 2, withoutNet: 20, withNet: 30, unknown: 0 });
+  });
+
+  it("does not count unknown stop losses as missing (audit #11)", () => {
+    const mixed = make([
+      { at: "2026-03-02T09:00", mins: 10, pnl: 50, sl: null, tags: ["sl-unknown"] },
+      { at: "2026-03-03T09:00", mins: 10, pnl: -20, sl: null },
+      { at: "2026-03-04T09:00", mins: 10, pnl: 15 },
+    ]);
+    expect(stopLossCoverage(mixed)).toEqual({ share: 0.5, without: 1, withoutNet: -20, withNet: 15, unknown: 1 });
+    expect(notableTrades(mixed, null).best[0].notes).toContain("SL tidak tercatat");
   });
 
   it("finds the day after a big profit day", () => {
@@ -102,6 +112,13 @@ describe("monthly, weekly, after big days, stop loss coverage", () => {
 });
 
 describe("lastDayLesson", () => {
+  it("still addresses rules broken on a profitable day (audit #10)", () => {
+    const lesson = lastDayLesson(make([{ at: "2026-07-03T09:00", mins: 10, pnl: 40, sl: null }]), null, dayOf)!;
+    expect(lesson.breaks).toEqual([{ label: "Tanpa SL", count: 1, pnl: 40 }]);
+    expect(lesson.lesson).toContain("Profit tidak membuktikan disiplin");
+    expect(lesson.lesson).not.toContain("Hari yang disiplin");
+  });
+
   it("picks the costliest rule break of the last day", () => {
     const lesson = lastDayLesson(
       make([
@@ -155,6 +172,17 @@ describe("checkPlan", () => {
     const r = checkPlan({ ...base, lot: 0.05 }, money);
     expect(r.perspectives[0]).toMatchObject({ verdict: "stop" });
     expect(r.perspectives[0].points).toContain("Lot sesuai aturan: 0.02.");
+  });
+
+  it("never approves a plan whose risk could not be worked out (audit #1)", () => {
+    const gbpjpy = INSTRUMENTS.find((i) => i.symbol === "GBPJPY")!;
+    const noRate = checkPlan({ ...base, instrument: gbpjpy, entry: 195, stopLoss: 194, lot: 100 }, money);
+    expect(noRate.verdict).toBe("unknown");
+    expect(noRate.perspectives[0].points[0]).toBe("Belum bisa dinilai: Isi kurs USD/JPY untuk pair ini.");
+    const withRate = checkPlan({ ...base, instrument: gbpjpy, entry: 195, stopLoss: 194, lot: 100, usdToQuote: 150 }, money);
+    expect(withRate.verdict).toBe("stop");
+    expect(withRate.risk).toBe(66667);
+    expect(checkPlan({ ...base, balance: null }, money).verdict).toBe("unknown");
   });
 
   it("stops when the daily limits are used up", () => {

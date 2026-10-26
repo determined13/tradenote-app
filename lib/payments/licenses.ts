@@ -50,9 +50,10 @@ export async function grantLicense(admin: Admin, input: GrantInput): Promise<str
   if (license.status !== "active") return "license_revoked_not_sent";
   if (license.key_emailed_at) return "license_exists_email_already_sent";
 
-  if (!process.env.RESEND_API_KEY) {
-    console.warn("License created but RESEND_API_KEY is not set; send it with: npm run license -- send", license.email);
-    return "license_created_email_not_configured";
+  if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM || !process.env.APP_URL) {
+    // Answer with an error so the platform retries; the license is saved and the
+    // key can also be sent later with: npm run license -- send-pending
+    throw new RetryLaterError("license saved, but email is not configured (RESEND_API_KEY, EMAIL_FROM, APP_URL)");
   }
 
   const sent = await sendLicenseEmail({

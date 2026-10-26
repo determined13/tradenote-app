@@ -7,7 +7,7 @@ import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/form
 import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
-import { parseStatement } from "@/lib/import/statement";
+import { parseStatement, statementNote } from "@/lib/import/statement";
 import { extractedTradeSchema, toTradeRows, type ExtractedTrade } from "@/lib/import/mt5";
 import { bacaLaporan, bacaScreenshot, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
 
@@ -190,9 +190,7 @@ export function ImportClient() {
         detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
         symbols: [...new Set(valid.map((t) => t.symbol))],
       });
-      const note = statement.unmatched
-        ? `${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`
-        : null;
+      const note = statementNote(statement);
       return { ok: true, trades: valid, invalid: statement.trades.length - valid.length, note, account, accounts };
     }
     if (text.length > MAX_REPORT_CHARS) {

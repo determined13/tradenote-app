@@ -1,6 +1,7 @@
 // Manage licenses from the terminal.
 //   npm run license -- add buyer@email.com ["Product name"] [--kirim]
 //   npm run license -- send buyer@email.com      (email the key again)
+//   npm run license -- send-pending              (email every active key not sent yet)
 //   npm run license -- list
 //   npm run license -- revoke buyer@email.com
 //   npm run license -- activate buyer@email.com
@@ -57,6 +58,18 @@ async function main() {
       for (const license of data) await emailKey(license);
       break;
     }
+    case "send-pending": {
+      const { data, error } = await db
+        .from("licenses")
+        .select("id, email, license_key, product")
+        .eq("status", "active")
+        .is("key_emailed_at", null)
+        .order("created_at", { ascending: true });
+      if (error) throw error;
+      if (!data.length) console.log("No unsent license keys.");
+      for (const license of data) await emailKey(license);
+      break;
+    }
     case "list": {
       const { data, error } = await db
         .from("licenses")
@@ -81,7 +94,7 @@ async function main() {
       break;
     }
     default:
-      console.log("Commands: add <email> [product] [--kirim] | send <email> | list | revoke <email> | activate <email>");
+      console.log("Commands: add <email> [product] [--kirim] | send <email> | send-pending | list | revoke <email> | activate <email>");
   }
 }
 

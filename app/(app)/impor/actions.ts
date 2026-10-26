@@ -6,10 +6,17 @@ import { requireUser } from "@/lib/auth";
 import { GeminiQuotaError } from "@/lib/gemini";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
 import { getAccounts, getLastUsedAccountId, getSymbolsByAccount } from "@/lib/data";
-import { suggestAccount, toAccountCurrency, type AccountRef, type AccountSuggestion, type DetectedAccount } from "@/lib/import/accounts";
+import {
+  sameBrokerName,
+  suggestAccount,
+  toAccountCurrency,
+  type AccountRef,
+  type AccountSuggestion,
+  type DetectedAccount,
+} from "@/lib/import/accounts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
-import { parseStatement } from "@/lib/import/statement";
+import { parseStatement, statementNote } from "@/lib/import/statement";
 
 export type ReadResult =
   | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[] } & Omit<ExtractResult, "detected">)
@@ -35,7 +42,7 @@ async function suggestFor(detected: DetectedAccount, symbols: string[]) {
     getSymbolsByAccount(),
     getLastUsedAccountId(),
   ]);
-  const refs: AccountRef[] = accounts.map(({ id, name, currency, account_number }) => ({ id, name, currency, account_number }));
+  const refs: AccountRef[] = accounts.map(({ id, name, currency, account_number, broker }) => ({ id, name, currency, account_number, broker }));
   const account = suggestAccount({ accounts: refs, detected, symbols, symbolsByAccount, lastUsedAccountId });
   return { account, accounts: refs };
 }
@@ -104,9 +111,7 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
       const parsed = extractedTradeSchema.safeParse(t);
       return parsed.success ? [parsed.data] : [];
     });
-    const note = statement.unmatched
-      ? `${statement.unmatched} penutupan posisi dilewati karena posisi pembukanya tidak ada di laporan ini (dibuka sebelum periode laporan).`
-      : null;
+    const note = statementNote(statement);
     return withAccount({
       trades,
       invalid: statement.trades.length - trades.length,
@@ -165,20 +170,23 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
   const accountId = await resolveAccount(supabase, parsed.data.account);
   if (!accountId) return { ok: false, error: "Akun trading tidak ditemukan atau gagal dibuat." };
 
-  const { data, error } = await supabase
-    .from("trades")
-    .upsert(
-      rows.map((row) => ({ ...row, account_id: accountId })),
-      { onConflict: "user_id,import_fingerprint", ignoreDuplicates: true },
-    )
-    .select("id");
+  const withAccount = rows.map((row) => ({ ...row, account_id: accountId }));
+  const save = (onConflict: string) =>
+    supabase.from("trades").upsert(withAccount, { onConflict, ignoreDuplicates: true }).select("id");
+  // Duplicates are per trading account (two accounts can share ticket numbers).
+  let { data, error } = await save("user_id,account_id,import_fingerprint");
+  if (error?.code === "42P10") {
+    // The 2026-10-26 migration has not been run yet: use the old per-user index.
+    ({ data, error } = await save("user_id,import_fingerprint"));
+  }
   if (error) {
     console.error("Saving imported trades failed", error);
     return { ok: false, error: "Gagal menyimpan trade. Coba lagi." };
   }
 
   revalidatePath("/", "layout");
-  return { ok: true, inserted: data.length, duplicates: rows.length - data.length, accountId };
+  const inserted = data?.length ?? 0;
+  return { ok: true, inserted, duplicates: rows.length - inserted, accountId };
 }
 
 type Supabase = Awaited<ReturnType<typeof requireUser>>["supabase"];
@@ -192,12 +200,13 @@ async function resolveAccount(supabase: Supabase, choice: z.infer<typeof saveInp
   }
   const draft = choice.new;
   if (draft.number) {
-    const { data: existing } = await supabase
+    // Reuse only the same login at the same broker; another broker gets its own account.
+    const { data: sameNumber } = await supabase
       .from("trading_accounts")
-      .select("id")
-      .eq("account_number", draft.number)
-      .maybeSingle();
-    if (existing) return existing.id;
+      .select("id, broker")
+      .eq("account_number", draft.number);
+    const sameBroker = (sameNumber ?? []).find((a) => sameBrokerName(a.broker, draft.broker));
+    if (sameBroker) return sameBroker.id;
   }
   const { data, error } = await supabase
     .from("trading_accounts")

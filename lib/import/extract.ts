@@ -30,6 +30,7 @@ const responseSchema: ResponseSchema = {
           ticket: nullableString,
           stop_loss: nullableNumber,
           take_profit: nullableNumber,
+          image: { type: SchemaType.INTEGER, nullable: true, description: "1-based number of the screenshot this row is in." },
         },
         required: ["symbol", "side", "volume", "open_price", "close_price", "profit", "close_time"],
       },
@@ -61,7 +62,8 @@ Rules:
 - If only one time is shown for a position, it is the close time: set open_time to null.
 - side is "buy" or "sell".
 - ticket is the position or deal ID (for example "#51234567" → "51234567"), or null.
-- stop_loss / take_profit: the S/L and T/P values if shown, else null.
+- stop_loss / take_profit: the S/L and T/P values if shown; 0 if shown as 0.00; null if not visible at all.
+- image: the number (1, 2, …) of the screenshot the row is in, counting in the order given.
 - Use null for anything not visible. Never guess.
 - account_number / account_currency: fill only when the input clearly shows them (for example
   "A/C No: 12345", "Currency: USC", or a currency code next to the balance). Never guess.

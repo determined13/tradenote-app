@@ -37,6 +37,15 @@ export async function POST(request: Request) {
     return Response.json({ ok: false }, { status: 503 });
   }
 
+  // Platforms resend events: one that already finished is not processed again.
+  const { data: previous } = await admin
+    .from("payment_events")
+    .select("processed_at, result")
+    .eq("source", LYNK_SOURCE)
+    .eq("event_id", eventId)
+    .maybeSingle();
+  if (previous?.processed_at) return Response.json({ ok: true, result: previous.result, replay: true });
+
   let result: string;
   try {
     result = await handleLynkEvent(event, {

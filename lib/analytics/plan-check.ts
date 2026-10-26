@@ -4,7 +4,8 @@
 
 import { calculateLot, type InstrumentPreset } from "./lot-size";
 
-export type Verdict = "ok" | "warn" | "stop";
+/** "unknown": a required number could not be worked out, so the plan cannot be approved. */
+export type Verdict = "ok" | "warn" | "unknown" | "stop";
 
 export type PlanInput = {
   instrument: InstrumentPreset;
@@ -31,12 +32,14 @@ export type PlanInput = {
 
 export type Perspective = { name: string; verdict: Verdict; points: string[] };
 
-const worst = (verdicts: Verdict[]): Verdict => (verdicts.includes("stop") ? "stop" : verdicts.includes("warn") ? "warn" : "ok");
+const ORDER: Verdict[] = ["ok", "warn", "unknown", "stop"];
+const worst = (verdicts: Verdict[]): Verdict => verdicts.reduce((a, b) => (ORDER.indexOf(b) > ORDER.indexOf(a) ? b : a), "ok");
 
 export function checkPlan(p: PlanInput, money: (v: number) => string): { verdict: Verdict; perspectives: Perspective[]; risk: number | null } {
   // Money lost if the stop loss is hit with this lot.
   let risk: number | null = null;
   let maxLot: number | null = null;
+  let riskError: string | null = null;
   if (p.stopLoss && p.balance) {
     const r = calculateLot({
       instrument: p.instrument,
@@ -50,7 +53,7 @@ export function checkPlan(p: PlanInput, money: (v: number) => string): { verdict
     if (r.ok) {
       risk = Math.round(p.lot * r.lossPerLot * 100) / 100;
       maxLot = r.lot;
-    }
+    } else riskError = r.error;
   }
 
   // 1. Conservative: risk per trade.
@@ -64,9 +67,13 @@ export function checkPlan(p: PlanInput, money: (v: number) => string): { verdict
     conservative.verdict = "stop";
     conservative.points.push(p.direction === "long" ? "Untuk buy, SL harus di bawah harga entry." : "Untuk sell, SL harus di atas harga entry.");
   } else if (!p.balance) {
-    conservative.verdict = "warn";
-    conservative.points.push("Isi saldo awal akun di Pengaturan supaya risiko per trade bisa dihitung.");
-  } else if (risk != null) {
+    conservative.verdict = "unknown";
+    conservative.points.push("Belum bisa dinilai: isi saldo awal akun di Pengaturan supaya risiko per trade bisa dihitung.");
+  } else if (risk == null) {
+    // Never approve a plan whose risk could not be worked out.
+    conservative.verdict = "unknown";
+    conservative.points.push(`Belum bisa dinilai: ${riskError ?? "risiko tidak bisa dihitung"}`);
+  } else {
     const planned = (p.balance * p.riskPct) / 100;
     const pct = (risk / p.balance) * 100;
     conservative.points.push(`Kalau kena SL: rugi ${money(risk)} (${pct.toFixed(2)}% saldo). Aturanmu ${p.riskPct}%.`);

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { currencyFromSymbols, suggestAccount, toAccountCurrency, type AccountRef } from "./accounts";
+import { currencyFromSymbols, sameBrokerName, suggestAccount, toAccountCurrency, type AccountRef } from "./accounts";
 
 const idr: AccountRef = { id: "idr", name: "Akun utama", currency: "IDR", account_number: null };
-const hf: AccountRef = { id: "hf", name: "HF Markets 223021903", currency: "USC", account_number: "223021903" };
+const hf: AccountRef = { id: "hf", name: "HF Markets 223021903", currency: "USC", account_number: "223021903", broker: "HF Markets" };
 const usd: AccountRef = { id: "usd", name: "Exness", currency: "USD", account_number: "998877" };
 
 const none = { number: null, currency: null, broker: null };
@@ -19,6 +19,18 @@ describe("suggestAccount", () => {
       kind: "existing",
       accountId: "hf",
       reason: "Nomor akun 223021903 dari laporan",
+    });
+  });
+
+  it("does not merge the same login number at another broker (audit #8)", () => {
+    expect(suggestAccount({ ...base, detected: { number: "223021903", currency: "USC", broker: "Other Broker" }, symbols: ["XAUUSDc"] })).toMatchObject({
+      kind: "new",
+      name: "Other Broker 223021903",
+    });
+    // Without a broker in the report, the number still finds the account.
+    expect(suggestAccount({ ...base, detected: { number: "223021903", currency: null, broker: null }, symbols: [] })).toMatchObject({
+      kind: "existing",
+      accountId: "hf",
     });
   });
 
@@ -66,6 +78,12 @@ describe("suggestAccount", () => {
 });
 
 describe("helpers", () => {
+  it("compares broker names loosely", () => {
+    expect(sameBrokerName("HF Markets", "hf-markets")).toBe(true);
+    expect(sameBrokerName("HF Markets", "Exness")).toBe(false);
+    expect(sameBrokerName(null, null)).toBe(true);
+  });
+
   it("reads currencies and cent symbols", () => {
     expect(toAccountCurrency(" usc ")).toBe("USC");
     expect(toAccountCurrency("EUR")).toBeNull();

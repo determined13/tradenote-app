@@ -20,6 +20,10 @@ const closed = <T extends ReviewTrade>(ts: T[]) => ts.filter((t) => t.pnl != nul
 
 export const isStopOut = (t: ReviewTrade) => t.tags?.includes("stop-out") ?? false;
 export const hasStopLoss = (t: ReviewTrade) => t.stop_loss != null && t.stop_loss > 0;
+/** False when the source (a Deals report, a collapsed screenshot) does not show stop losses. */
+export const stopLossKnown = (t: ReviewTrade) => !(t.tags?.includes("sl-unknown") ?? false);
+/** Known to have had no stop loss. Unknown is never counted as a rule break. */
+export const missingStopLoss = (t: ReviewTrade) => stopLossKnown(t) && !hasStopLoss(t);
 
 /**
  * Opposite positions on the same symbol that were open at the same time.
@@ -76,7 +80,8 @@ function describe(
   if (pair.length) notes.push("Hedge");
   else if (hedges.has(t.id)) notes.push("Ada posisi berlawanan");
   if (isStopOut(t)) notes.push("Stop-out");
-  if (!hasStopLoss(t)) notes.push("Tanpa SL");
+  if (missingStopLoss(t)) notes.push("Tanpa SL");
+  else if (!stopLossKnown(t)) notes.push("SL tidak tercatat");
   if (overlot != null && t.quantity >= overlot - 1e-9) notes.push("Overlot");
   if (t.emotion !== "TENANG") notes.push(t.emotion);
 
@@ -84,12 +89,12 @@ function describe(
   if (kind === "best") {
     const risky = isStopOut(t) || hedges.has(t.id) || (overlot != null && t.quantity >= overlot - 1e-9) || t.emotion !== "TENANG";
     if (pair.length) lesson = `Profit ini dibarengi posisi berlawanan; hasil gabungannya ${pairPnl! >= 0 ? "+" : ""}${pairPnl}. Nilai hasil satu ide secara utuh, bukan per tiket.`;
-    else if (!hasStopLoss(t)) lesson = "Profit tanpa stop loss belum membuktikan rencana risiko yang baik. Catat setupnya, lalu ulangi dengan SL terpasang.";
+    else if (missingStopLoss(t)) lesson = "Profit tanpa stop loss belum membuktikan rencana risiko yang baik. Catat setupnya, lalu ulangi dengan SL terpasang.";
     else if (risky) lesson = `Profit ini datang dari kondisi berisiko (${notes.join(", ")}). Hasil bagus, tapi bukan pola untuk diulang.`;
     else lesson = "Contoh yang layak diulang: catat setup, alasan entry dan cara keluarnya di jurnal.";
   } else if (isStopOut(t)) lesson = "Ditutup paksa broker karena margin tidak cukup. Batasi total lot terbuka supaya tidak sampai stop-out.";
   else if (pair.length) lesson = `Hedge tidak menghapus rugi; hasil gabungannya ${pairPnl! >= 0 ? "+" : ""}${pairPnl}. Lebih baik cut loss daripada membuka posisi lawan.`;
-  else if (!hasStopLoss(t)) lesson = "Tanpa stop loss, rugi dibiarkan membesar. Pasang SL sejak entry dan jangan digeser menjauh.";
+  else if (missingStopLoss(t)) lesson = "Tanpa stop loss, rugi dibiarkan membesar. Pasang SL sejak entry dan jangan digeser menjauh.";
   else if (overlot != null && t.quantity >= overlot - 1e-9) lesson = "Lot jauh di atas biasanya membuat rugi ini membesar. Pakai lot dari kalkulator risiko.";
   else if (t.emotion === "REVENGE TRADING") lesson = "Dibuka sesaat setelah rugi dengan lot lebih besar. Ambil jeda setelah loss.";
   else if (t.emotion === "FOMO / LAYERING") lesson = "Bagian dari posisi yang ditumpuk searah. Batasi jumlah posisi per simbol.";
@@ -200,14 +205,17 @@ export function afterBigDays(trades: ReviewTrade[], dayOf: (iso: string) => stri
   };
 }
 
+/** Stop loss use among trades whose source shows stop losses; `unknown` counts the rest. */
 export function stopLossCoverage(trades: ReviewTrade[]) {
-  const list = closed(trades);
+  const all = closed(trades);
+  const list = all.filter(stopLossKnown);
   const without = list.filter((t) => !hasStopLoss(t));
   return {
     share: list.length ? without.length / list.length : 0,
     without: without.length,
     withoutNet: round2(sum(without.map((t) => t.pnl!))),
     withNet: round2(sum(list.filter(hasStopLoss).map((t) => t.pnl!))),
+    unknown: all.length - list.length,
   };
 }
 
@@ -234,7 +242,7 @@ export function lastDayLesson(trades: ReviewTrade[], overlot: number | null, day
     group("Menumpuk posisi", (t) => t.emotion === "FOMO / LAYERING" && t.emotionMeta.stacked === true),
     group("Overlot", (t) => overlot != null && t.quantity >= overlot - 1e-9),
     group("Stop-out", isStopOut),
-    group("Tanpa SL", (t) => !hasStopLoss(t)),
+    group("Tanpa SL", missingStopLoss),
   ].filter((b) => b.count > 0);
 
   const RULE: Record<string, string> = {
@@ -245,11 +253,15 @@ export function lastDayLesson(trades: ReviewTrade[], overlot: number | null, day
     "Tanpa SL": "Hari ini: pasang stop loss sebelum menekan tombol buy/sell.",
   };
   const costliest = [...breaks].filter((b) => b.pnl < 0).sort((a, b) => a.pnl - b.pnl)[0];
+  // A rule broken on a profitable day is still a rule broken: profit is not proof of discipline.
+  const mostFrequent = [...breaks].sort((a, b) => b.count - a.count)[0];
   const net = round2(sum(today.map((t) => t.pnl!)));
   const lesson = costliest
     ? RULE[costliest.label]
-    : net >= 0
-      ? "Hari yang disiplin. Ulangi persiapan dan aturan yang sama, termasuk batas harian."
-      : "Rugi tanpa pelanggaran aturan adalah bagian dari trading. Tetap pada batas harian dan jangan menambah lot untuk mengejar.";
+    : mostFrequent
+      ? `Hasilnya tidak rugi, tapi ada ${mostFrequent.count} trade "${mostFrequent.label}". Profit tidak membuktikan disiplin. ${RULE[mostFrequent.label]}`
+      : net >= 0
+        ? "Hari yang disiplin. Ulangi persiapan dan aturan yang sama, termasuk batas harian."
+        : "Rugi tanpa pelanggaran aturan adalah bagian dari trading. Tetap pada batas harian dan jangan menambah lot untuk mengejar.";
   return { day, trades: today.length, net, breaks, lesson };
 }
