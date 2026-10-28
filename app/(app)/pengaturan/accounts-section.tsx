@@ -60,7 +60,12 @@ function AccountForm({ account, tradeCount = 0, onDone }: { account?: TradingAcc
 
   return (
     <div className="rounded-xl border border-border p-4">
-      <form action={formAction} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <form
+        action={formAction}
+        // React resets forms after actions; keep the account values and failed-save drafts.
+        onReset={(event) => event.preventDefault()}
+        className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"
+      >
         <input type="hidden" name="id" value={account?.id ?? ""} />
         <Field label="Nama akun" className="lg:col-span-2">
           <input name="name" required maxLength={60} defaultValue={account?.name ?? ""} placeholder="Misalnya HFM Cent" className="input" />
