@@ -56,13 +56,19 @@ function aiError(error: unknown): Extract<ReadResult, { ok: false }> {
     };
   }
   const message = String((error as Error)?.message ?? "");
+  if ((error as { status?: number } | null)?.status === 402 || /prepayment credits are depleted/i.test(message)) {
+    return {
+      ok: false,
+      error: "Kredit layanan pembacaan AI habis. Hubungi admin untuk memulihkannya. Sementara itu, impor file laporan MT5 tanpa AI.",
+    };
+  }
   if (/GEMINI_API_KEY|API key not valid|API_KEY_INVALID/i.test(message)) {
     return { ok: false, error: "Layanan AI belum dikonfigurasi di server (GEMINI_API_KEY). Hubungi admin." };
   }
   if (/high demand|overloaded|503|abort|timeout/i.test(message)) {
     return { ok: false, error: `Server AI sedang sibuk atau lambat. ${PATIENCE}`, retryAfterSec: 20 };
   }
-  return { ok: false, error: `AI gagal membaca data. Kirim screenshot yang lebih jelas. ${PATIENCE}`, retryAfterSec: 10 };
+  return { ok: false, error: `Layanan pembacaan AI gagal memproses data. Coba lagi nanti, atau impor file laporan MT5 tanpa AI. ${PATIENCE}`, retryAfterSec: 10 };
 }
 
 /** The account an import most likely belongs to, plus all accounts for the picker. */
