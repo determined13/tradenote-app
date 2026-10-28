@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireUser } from "@/lib/auth";
 import { parseAmount } from "@/lib/format";
+import { brokerUtcOffsetInput } from "@/lib/account-settings";
 
 export type SettingsState = { ok?: boolean; error?: string };
 
@@ -57,6 +58,7 @@ function accountSchema(rupiah: boolean) {
     ),
     starting_balance: optionalPositive,
     max_daily_loss: optionalPositive,
+    broker_utc_offset_minutes: brokerUtcOffsetInput,
   });
 }
 
@@ -67,7 +69,7 @@ export async function simpanAkun(_prev: SettingsState, formData: FormData): Prom
   const rupiah = formData.get("currency") === "IDR";
   const parsed = accountSchema(rupiah).safeParse(Object.fromEntries(formData));
   if (!parsed.success) {
-    return { error: "Cek lagi: nama wajib diisi, nomor akun hanya angka, saldo dan batas rugi harus positif." };
+    return { error: "Cek lagi: nama wajib diisi, nomor akun hanya angka, saldo dan batas rugi harus positif. Jam server broker harus UTC−12 sampai UTC+14 dalam kelipatan 15 menit." };
   }
 
   const { id, ...fields } = parsed.data;

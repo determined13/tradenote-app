@@ -9,7 +9,9 @@
 //
 // Returns null when no known table is found, so the caller can fall back to AI.
 
-import type { ExtractedTrade } from "./mt5";
+import { parseMt5Time, type ClosedDeal, type ExtractedTrade } from "./mt5";
+
+export type ReportedTotalKind = "net" | "gross" | "unknown";
 
 export type StatementResult = {
   format: "positions" | "deals";
@@ -18,6 +20,8 @@ export type StatementResult = {
   unmatched: number;
   /** Deals of a kind not rebuilt yet (netting reversals "in/out"). */
   unsupported: number;
+  /** Recognized trading rows that contained invalid values. */
+  invalid: number;
   /** Account currency printed in the report header, e.g. "USC". */
   currency: string | null;
   /** Account number from the header ("A/C No: 223021903" or "Account: 223021903"). */
@@ -26,6 +30,7 @@ export type StatementResult = {
   broker: string | null;
   /** Result the report prints: "Total Net Profit:" (MT5 PC) or "Closed P/L:" (daily statements). */
   reportedNet: number | null;
+  reportedTotalKind: ReportedTotalKind;
 };
 
 function readHeader(text: string, lines: string[]) {
@@ -38,20 +43,23 @@ function readHeader(text: string, lines: string[]) {
   const broker = brokerRaw
     ? brokerRaw.replace(/\(.*?\)/g, "").replace(/\b(Ltd|Limited|LLC|Inc|Pty|Group)\b\.?/gi, "").replace(/\s+/g, " ").trim() || null
     : null;
-  return { currency, accountNumber, broker, reportedNet: readReportedNet(lines) };
+  return { currency, accountNumber, broker, ...readReportedNet(lines) };
 }
 
 /** The total a report prints for its closed trades, used to check nothing was missed. */
-function readReportedNet(lines: string[]): number | null {
+function readReportedNet(lines: string[]): { reportedNet: number | null; reportedTotalKind: ReportedTotalKind } {
   for (const line of lines) {
-    const match = line.match(/(?:^|\t)\s*(?:Total Net Profit|Closed (?:Trade )?P\/L)\s*:\s*(.*)$/i);
+    const match = line.match(/(?:^|\t)\s*(Total Net Profit|Total Gross Profit|Closed (?:Trade )?P\/L)\s*:\s*(.*)$/i);
     if (!match) continue;
     // The value is the next cell; pasted text may use spaces instead of tabs.
-    const value = match[1].split("\t").map((c) => c.trim()).find(Boolean)?.match(/^-?\d[\d\s\u00a0]*(?:\.\d+)?/)?.[0];
+    const value = match[2].split("\t").map((c) => c.trim()).find(Boolean)?.match(/^-?\d[\d\s\u00a0]*(?:\.\d+)?/)?.[0];
     const n = num(value);
-    if (Number.isFinite(n)) return n;
+    if (Number.isFinite(n)) return {
+      reportedNet: n,
+      reportedTotalKind: /^Total Net Profit$/i.test(match[1]) ? "net" : /^Total Gross Profit$/i.test(match[1]) ? "gross" : "unknown",
+    };
   }
-  return null;
+  return { reportedNet: null, reportedTotalKind: "unknown" };
 }
 
 type Side = "buy" | "sell";
@@ -88,9 +96,17 @@ function findHeader(lines: string[], test: (cells: string[]) => boolean) {
 
 function rowsAfter(lines: string[], headerIndex: number) {
   const rows: string[][] = [];
+  const typeColumn = columnFinder(cellsOf(lines[headerIndex]))(["type"]);
   for (let i = headerIndex + 1; i < lines.length; i++) {
     const cells = cellsOf(lines[i]);
     if (!isTime(cells[0])) {
+      if (rows.length && /^(?:orders|deals|positions|results|open positions|working orders)$/i.test(cells[0])) break;
+      // Keep recognizable trading rows with a broken timestamp: the parser must
+      // report these as invalid rather than losing them before quality counting.
+      if (typeColumn >= 0 && /^(buy|sell)$/i.test(cells[typeColumn] ?? "")) {
+        rows.push(cells);
+        continue;
+      }
       // The table ends at the first non-data line after some data rows.
       if (rows.length && lines[i].trim() && !lines[i].includes("\t")) break;
       continue;
@@ -131,7 +147,7 @@ function closeReasonsFromDeals(lines: string[], headerIndex: number) {
   return reasons;
 }
 
-function parsePositions(lines: string[], headerIndex: number, reasons = new Map<string, CloseReason>()): ExtractedTrade[] {
+function parsePositions(lines: string[], headerIndex: number, reasons = new Map<string, CloseReason>()): { trades: ExtractedTrade[]; invalid: number } {
   const col = columnFinder(cellsOf(lines[headerIndex]));
   const c = {
     openTime: col(["time", "open time"]),
@@ -145,13 +161,17 @@ function parsePositions(lines: string[], headerIndex: number, reasons = new Map<
     closeTime: col(["time", "close time"], 1),
     closePrice: col(["price"], 1),
     commission: col(["commission"]),
+    fee: col(["fee"]),
     swap: col(["swap"]),
     profit: col(["profit"]),
   };
   const trades: ExtractedTrade[] = [];
+  let invalid = 0;
   for (const r of rowsAfter(lines, headerIndex)) {
     const type = r[c.type]?.toLowerCase();
     if (type !== "buy" && type !== "sell") continue;
+    const optionalNumber = (index: number) => index < 0 || !r[index]?.trim() ? 0 : num(r[index]);
+    const stopLoss = c.sl < 0 ? null : !r[c.sl]?.trim() ? 0 : num(r[c.sl]);
     const trade = {
       symbol: r[c.symbol],
       side: type as Side,
@@ -161,11 +181,12 @@ function parsePositions(lines: string[], headerIndex: number, reasons = new Map<
       open_time: r[c.openTime] ?? null,
       close_time: r[c.closeTime] ?? null,
       profit: num(r[c.profit]),
-      swap: num(r[c.swap]) || 0,
-      commission: num(r[c.commission]) || 0,
+      swap: optionalNumber(c.swap),
+      commission: -Math.abs(optionalNumber(c.commission)) - Math.abs(optionalNumber(c.fee)),
       ticket: r[c.ticket] || null,
+      ticket_kind: "position" as const,
       // An empty S/L cell means no stop loss (0); without the column it is unknown (null).
-      stop_loss: c.sl >= 0 ? num(r[c.sl]) || 0 : null,
+      stop_loss: stopLoss != null && Number.isFinite(stopLoss) ? stopLoss : null,
       take_profit: num(r[c.tp]) || null,
       close_reason:
         reasons.get(`${r[c.symbol]}|${r[c.closeTime]}|${num(r[c.closePrice])}`) ??
@@ -173,11 +194,13 @@ function parsePositions(lines: string[], headerIndex: number, reasons = new Map<
         null,
       image: null,
     };
-    if (trade.symbol && trade.volume > 0 && trade.open_price > 0 && trade.close_price > 0 && Number.isFinite(trade.profit)) {
+    if (trade.symbol && trade.volume > 0 && trade.open_price > 0 && trade.close_price > 0
+      && [trade.profit, trade.commission, trade.swap].every(Number.isFinite)
+      && parseMt5Time(trade.open_time) && parseMt5Time(trade.close_time)) {
       trades.push(trade);
-    }
+    } else invalid++;
   }
-  return trades;
+  return { trades, invalid };
 }
 
 type Deal = {
@@ -185,6 +208,7 @@ type Deal = {
   ticket: string | null;
   /** The order that created the deal. For an opening deal this is the position ID. */
   order: string | null;
+  position: string | null;
   symbol: string;
   side: Side;
   volume: number;
@@ -213,6 +237,7 @@ type Rebuilt = {
   costs: number;
   ticket: string | null;
   reason: CloseReason | null;
+  closedDeals: ClosedDeal[];
 };
 
 // Contract sizes tried when matching closes to opens: metals/oil, forex, crypto/indices, silver.
@@ -226,12 +251,13 @@ function entryKind(value: string | undefined): Deal["entry"] {
   return "other";
 }
 
-function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTrade[]; unmatched: number; unsupported: number } {
+function parseDeals(lines: string[], headerIndex: number, positions: ExtractedTrade[] = []): { trades: ExtractedTrade[]; unmatched: number; unsupported: number; invalid: number } {
   const col = columnFinder(cellsOf(lines[headerIndex]));
   const c = {
     time: col(["time", "open time"]),
     ticket: col(["deal", "ticket"]),
     order: col(["order"]),
+    position: col(["position", "position id"]),
     symbol: col(["symbol", "item"]),
     type: col(["type"]),
     entry: col(["entry", "direction"]),
@@ -245,23 +271,36 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
   };
 
   const deals: Deal[] = [];
+  let invalid = 0;
+  const seenDeals = new Set<string>();
   for (const r of rowsAfter(lines, headerIndex)) {
     const side = r[c.type]?.toLowerCase();
     if (side !== "buy" && side !== "sell") continue; // balance, credit, ...
-    deals.push({
+    const optionalNumber = (index: number) => index < 0 || !r[index]?.trim() ? 0 : num(r[index]);
+    const deal: Deal = {
       time: r[c.time],
       ticket: r[c.ticket] || null,
       order: c.order >= 0 ? r[c.order] || null : null,
+      position: c.position >= 0 ? r[c.position] || null : null,
       symbol: r[c.symbol],
       side,
       volume: num(r[c.volume]),
       price: num(r[c.price]),
       entry: entryKind(r[c.entry]),
-      costs: (num(r[c.commission]) || 0) + (c.fee >= 0 ? num(r[c.fee]) || 0 : 0),
-      swap: num(r[c.swap]) || 0,
-      profit: num(r[c.profit]) || 0,
+      costs: -Math.abs(optionalNumber(c.commission)) - Math.abs(optionalNumber(c.fee)),
+      swap: optionalNumber(c.swap),
+      profit: num(r[c.profit]),
       comment: c.comment >= 0 ? (r[c.comment] ?? "") : "",
-    });
+    };
+    if (!(deal.volume > 0 && deal.price > 0) || !deal.symbol || !parseMt5Time(deal.time)
+      || ![deal.volume, deal.price, deal.profit, deal.swap, deal.costs].every(Number.isFinite)) {
+      invalid++;
+      continue;
+    }
+    // The same exported deal may appear twice in a pasted/combined statement.
+    if (deal.ticket && seenDeals.has(deal.ticket)) continue;
+    if (deal.ticket) seenDeals.add(deal.ticket);
+    deals.push(deal);
   }
 
   const open: OpenDeal[] = [];
@@ -269,25 +308,63 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
   const rebuilt = new Map<string, Rebuilt>();
   let unmatched = 0;
   let unsupported = 0;
+  const netting = /\bnetting\b/i.test(lines.slice(0, headerIndex).join("\n"));
+  const nettingSymbols = new Set<string>();
+  const ambiguousSymbols = new Set<string>();
+  const snapshotCloses = new Map<string, ExtractedTrade[]>();
+  for (const position of positions) {
+    const key = `${position.symbol}|${position.side}|${position.close_time}|${position.close_price}`;
+    const group = snapshotCloses.get(key) ?? [];
+    group.push(position);
+    snapshotCloses.set(key, group);
+  }
 
   for (const deal of deals) {
-    if (!(deal.volume > 0 && deal.price > 0) || !deal.symbol) continue;
     if (deal.entry === "in") {
-      open.push({ ...deal, left: deal.volume, positionId: deal.order ?? deal.ticket });
+      const active = netting || nettingSymbols.has(deal.symbol)
+        ? open.find((o) => o.symbol === deal.symbol && o.side === deal.side && o.left > 1e-9) : undefined;
+      open.push({ ...deal, left: deal.volume, positionId: deal.position ?? active?.positionId ?? deal.order ?? deal.ticket });
       continue;
     }
     if (deal.entry === "reversal") {
       unsupported++; // a netting reversal closes and opens in one deal; not rebuilt
+      ambiguousSymbols.add(deal.symbol);
       continue;
     }
-    if (deal.entry !== "out") continue;
+    if (deal.entry !== "out") { unsupported++; continue; }
+    if (!deal.ticket) {
+      unsupported++;
+      continue;
+    }
+
+    const side = deal.side === "sell" ? "buy" : "sell";
+    const snapshots = (snapshotCloses.get(`${deal.symbol}|${side}|${deal.time}|${deal.price}`) ?? [])
+      .filter((p) => p.ticket && p.volume >= deal.volume - 1e-9);
+    const exactSnapshots = snapshots.filter((p) => Math.abs(p.volume - deal.volume) < 1e-9);
+    const exactProfit = exactSnapshots.filter((p) => Math.abs(p.profit - deal.profit) < 0.01);
+    const uniqueSnapshots = exactProfit.length ? exactProfit : exactSnapshots.length ? exactSnapshots : snapshots;
+    const snapshotId = uniqueSnapshots.length === 1 ? uniqueSnapshots[0].ticket : null;
+    if (ambiguousSymbols.has(deal.symbol) && !snapshotId && !deal.position) {
+      unsupported++;
+      continue;
+    }
 
     // A close of side X closes positions of the other side, opened before it.
-    const candidates = open.filter((o) => o.symbol === deal.symbol && o.side !== deal.side && o.left > 1e-9 && o.time <= deal.time);
+    const candidates = open.filter((o) => o.symbol === deal.symbol && o.side !== deal.side && o.left > 1e-9 && o.time <= deal.time
+      && (!deal.position || o.positionId === deal.position));
     const whole = candidates.filter((o) => o.left >= deal.volume - 1e-9);
+    const pinned = snapshotId ? whole.find((o) => o.positionId === snapshotId) : undefined;
 
     let parts: { open: OpenDeal; volume: number }[];
-    if (whole.length) {
+    if ((netting || nettingSymbols.has(deal.symbol)) && candidates.length) {
+      const available = candidates.reduce((s, o) => s + o.left, 0);
+      if (available < deal.volume - 1e-9) { unmatched++; continue; }
+      // MT5 netting uses one average entry. Keep all opening lots in that average
+      // after a partial close so the next close retains the same position ID.
+      parts = candidates.map((o) => ({ open: o, volume: o.left * deal.volume / available }));
+    } else if (pinned) {
+      parts = [{ open: pinned, volume: deal.volume }];
+    } else if (whole.length) {
       // Find the open whose price matches the entry implied by this close's profit.
       const sizes = contractBySymbol.has(deal.symbol) ? [contractBySymbol.get(deal.symbol)!] : CONTRACT_SIZES;
       let best: { open: OpenDeal; size: number; error: number } | null = null;
@@ -302,6 +379,13 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
         }
       }
       if (best) contractBySymbol.set(deal.symbol, best.size);
+      if (!best && whole.length > 1 && !deal.position) {
+        // Without a position reference or account mode, guessing FIFO can turn
+        // partial netting closes into different positions. Report the gap instead.
+        unsupported++;
+        ambiguousSymbols.add(deal.symbol);
+        continue;
+      }
       // No exact match (for example profit converted from another currency): oldest open of that size.
       const match = best?.open ?? whole.find((o) => Math.abs(o.volume - deal.volume) < 1e-9) ?? whole[0];
       parts = [{ open: match, volume: deal.volume }];
@@ -312,14 +396,12 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
         unmatched++;
         continue;
       }
-      parts = [];
-      let need = deal.volume;
-      for (const o of candidates) {
-        const take = Math.min(o.left, need);
-        parts.push({ open: o, volume: take });
-        need -= take;
-        if (need <= 1e-9) break;
-      }
+      // A close spanning opening lots establishes a net position. Preserve that
+      // identity and average entry for subsequent partial closes too.
+      nettingSymbols.add(deal.symbol);
+      const positionId = candidates[0]?.positionId ?? null;
+      for (const o of candidates) o.positionId = positionId;
+      parts = candidates.map((o) => ({ open: o, volume: o.left * deal.volume / available }));
     }
 
     // One rebuilt position per opening position (the first one for a netting close).
@@ -338,10 +420,26 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
       costs: 0,
       ticket: first.positionId,
       reason: null,
+      closedDeals: [],
+    };
+    const component: ClosedDeal = {
+      ticket: deal.ticket,
+      volume: deal.volume,
+      open_price: 0,
+      close_price: deal.price,
+      open_time: first.time,
+      close_time: deal.time,
+      profit: deal.profit,
+      swap: deal.swap,
+      commission: deal.costs,
     };
     for (const part of parts) {
       const share = part.volume / part.open.volume;
       row.openValue += part.open.price * part.volume;
+      component.open_price += part.open.price * part.volume / deal.volume;
+      component.commission += part.open.costs * share;
+      component.swap += part.open.swap * share;
+      if (part.open.time < component.open_time) component.open_time = part.open.time;
       row.costs += part.open.costs * share;
       row.swap += part.open.swap * share;
       if (part.open.time < row.openTime) row.openTime = part.open.time;
@@ -354,6 +452,7 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
     row.profit += deal.profit;
     row.swap += deal.swap;
     row.costs += deal.costs;
+    row.closedDeals.push(component);
     const reason = closeReason(deal.comment);
     if (reason && row.reason !== "stop-out") row.reason = reason;
     rebuilt.set(key, row);
@@ -373,13 +472,24 @@ function parseDeals(lines: string[], headerIndex: number): { trades: ExtractedTr
     commission: round(r.costs, 2),
     // Same identity as the Positions table: the position ID (its opening order).
     ticket: r.ticket,
+    ticket_kind: "position" as const,
     // Deals do not show stop losses: unknown, not "none".
     stop_loss: null,
     take_profit: null,
     close_reason: r.reason,
     image: null,
+    closed_deals: r.closedDeals.map((deal) => ({
+      ...deal,
+      volume: round(deal.volume, 8),
+      open_price: round(deal.open_price, 8),
+      profit: round(deal.profit, 2),
+      // Opening costs can be shared over many partial closes. Keep fractional
+      // cents here and round only after reconciliation sums the components.
+      swap: round(deal.swap, 8),
+      commission: round(deal.commission, 8),
+    })),
   }));
-  return { trades, unmatched, unsupported };
+  return { trades, unmatched, unsupported, invalid };
 }
 
 export function parseStatement(text: string): StatementResult | null {
@@ -394,18 +504,49 @@ export function parseStatement(text: string): StatementResult | null {
     lines,
     (h) => (h.includes("entry") || h.includes("direction")) && h.includes("profit") && (h.includes("symbol") || h.includes("item")),
   );
+  let invalidPositions = 0;
 
   if (positionsHeader >= 0) {
     // Positions have no comment column; stop-outs are marked on the closing deals.
     const reasons = dealsHeader >= 0 ? closeReasonsFromDeals(lines, dealsHeader) : undefined;
-    const trades = parsePositions(lines, positionsHeader, reasons);
-    if (trades.length) return { format: "positions", trades, unmatched: 0, unsupported: 0, ...header };
+    const { trades, invalid } = parsePositions(lines, positionsHeader, reasons);
+    invalidPositions = invalid;
+    if (trades.length || (invalid && dealsHeader < 0)) {
+      if (dealsHeader >= 0) {
+        const fromDeals = parseDeals(lines, dealsHeader, trades);
+        const byTicket = new Map(fromDeals.trades.filter((t) => t.ticket).map((t) => [t.ticket, t]));
+        for (const trade of trades) {
+          const rebuilt = trade.ticket ? byTicket.get(trade.ticket) : undefined;
+          // A snapshot may cover more than this report's Deals period. Keep the
+          // known identities too; reconciliation compares coverage separately.
+          if (rebuilt?.closed_deals) {
+            const components = rebuilt.closed_deals;
+            const volume = components.reduce((sum, deal) => sum + deal.volume, 0);
+            if (volume > trade.volume + 1e-8) continue;
+            if (Math.abs(volume - trade.volume) < 1e-8) {
+              // A full set must agree with the authoritative position's money.
+              // MT5 may display its last exit instead of the weighted exit, so
+              // a display-price difference alone does not invalidate deal IDs.
+              const profit = components.reduce((sum, deal) => sum + deal.profit, 0);
+              const fees = components.reduce((sum, deal) => sum + Math.abs(deal.commission), 0);
+              const swap = components.reduce((sum, deal) => sum + deal.swap, 0);
+              if (Math.abs(profit - trade.profit) >= 0.011 || Math.abs(fees - Math.abs(trade.commission ?? 0)) >= 0.011
+                || Math.abs(swap - (trade.swap ?? 0)) >= 0.011) continue;
+            }
+            trade.closed_deals = components;
+          }
+        }
+      }
+      return { format: "positions", trades, invalid, unmatched: 0, unsupported: 0, ...header };
+    }
   }
 
   if (dealsHeader >= 0) {
-    const { trades, unmatched, unsupported } = parseDeals(lines, dealsHeader);
-    if (trades.length || unmatched || unsupported) return { format: "deals", trades, unmatched, unsupported, ...header };
+    const { trades, unmatched, unsupported, invalid } = parseDeals(lines, dealsHeader);
+    if (trades.length || unmatched || unsupported || invalid) return { format: "deals", trades, invalid, unmatched, unsupported, ...header };
   }
+
+  if (invalidPositions) return { format: "positions", trades: [], invalid: invalidPositions, unmatched: 0, unsupported: 0, ...header };
 
   return null;
 }

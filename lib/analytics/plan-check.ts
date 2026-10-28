@@ -20,8 +20,10 @@ export type PlanInput = {
   usdToQuote?: number;
   maxDailyLoss: number | null;
   maxTradesPerDay: number | null;
-  todayPnl: number;
-  todayTrades: number;
+  todayPnl: number | null;
+  todayTrades: number | null;
+  /** False until a real broker clock or manual recent-loss details are available. */
+  recentLossKnown?: boolean;
   /** The most recent closed trade, if any. */
   lastClosed: { pnl: number; closedAtMs: number; quantity: number } | null;
   /** Last entry today on the same symbol and direction, if any. */
@@ -84,12 +86,18 @@ export function checkPlan(p: PlanInput, money: (v: number) => string): { verdict
 
   // 2. Neutral: daily limits.
   const neutral: Perspective = { name: "Batas harian", verdict: "ok", points: [] };
-  if (p.maxTradesPerDay != null) {
-    neutral.points.push(`Trade hari ini: ${p.todayTrades} dari maksimal ${p.maxTradesPerDay}.`);
-    if (p.todayTrades >= p.maxTradesPerDay) neutral.verdict = "stop";
+  const countKnown = p.todayTrades != null && Number.isInteger(p.todayTrades) && p.todayTrades >= 0;
+  const pnlKnown = p.todayPnl != null && Number.isFinite(p.todayPnl);
+  if (!countKnown || !pnlKnown) {
+    neutral.verdict = "unknown";
+    neutral.points.push("Belum bisa dinilai: lengkapi P&L dan jumlah entry hari ini, atau atur jam server broker di Pengaturan.");
   }
-  if (p.maxDailyLoss != null) {
-    const left = Math.round((p.maxDailyLoss + Math.min(0, p.todayPnl)) * 100) / 100;
+  if (p.maxTradesPerDay != null && countKnown) {
+    neutral.points.push(`Trade hari ini: ${p.todayTrades} dari maksimal ${p.maxTradesPerDay}.`);
+    if (p.todayTrades! >= p.maxTradesPerDay) neutral.verdict = "stop";
+  }
+  if (p.maxDailyLoss != null && pnlKnown) {
+    const left = Math.round((p.maxDailyLoss + Math.min(0, p.todayPnl!)) * 100) / 100;
     neutral.points.push(`Sisa batas rugi hari ini: ${money(Math.max(0, left))}.`);
     if (left <= 0) neutral.verdict = "stop";
     else if (risk != null && risk > left) {
@@ -101,10 +109,14 @@ export function checkPlan(p: PlanInput, money: (v: number) => string): { verdict
 
   // 3. Aggressive devil's advocate: emotion and exposure patterns.
   const emotion: Perspective = { name: "Penjaga emosi", verdict: "ok", points: [] };
+  if (p.recentLossKnown === false) {
+    emotion.verdict = "unknown";
+    emotion.points.push("Waktu dan hasil trade terakhir belum dikonfirmasi. Lengkapi kondisimu sekarang sebelum menilai pola setelah rugi.");
+  }
   const sinceLoss = p.lastClosed && p.lastClosed.pnl < 0 ? (p.nowMs - p.lastClosed.closedAtMs) / 60_000 : null;
   if (sinceLoss != null && sinceLoss >= 0 && sinceLoss < 30) {
     const bigger = p.lot >= p.lastClosed!.quantity * 1.5;
-    emotion.verdict = bigger ? "stop" : "warn";
+    emotion.verdict = worst([emotion.verdict, bigger ? "stop" : "warn"]);
     emotion.points.push(
       `Baru ${Math.round(sinceLoss)} menit sejak trade rugi${bigger ? `, dan lot naik ${p.lastClosed!.quantity} → ${p.lot}` : ""}. Ini pola revenge trading.`,
     );

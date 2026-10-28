@@ -28,6 +28,7 @@ const responseSchema: ResponseSchema = {
           swap: nullableNumber,
           commission: nullableNumber,
           ticket: nullableString,
+          ticket_kind: { type: SchemaType.STRING, nullable: true, format: "enum", enum: ["position", "deal"] },
           stop_loss: nullableNumber,
           take_profit: nullableNumber,
           image: { type: SchemaType.INTEGER, nullable: true, description: "1-based number of the screenshot this row is in." },
@@ -62,6 +63,7 @@ Rules:
 - If only one time is shown for a position, it is the close time: set open_time to null.
 - side is "buy" or "sell".
 - ticket is the position or deal ID (for example "#51234567" → "51234567"), or null.
+- ticket_kind is "position" or "deal" only when the source explicitly labels that kind of ID. Otherwise null. Never guess: these IDs have different meanings.
 - stop_loss / take_profit: the S/L and T/P values if shown; 0 if shown as 0.00; null if not visible at all.
 - image: the number (1, 2, …) of the screenshot the row is in, counting in the order given.
 - Use null for anything not visible. Never guess.

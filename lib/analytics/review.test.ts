@@ -28,7 +28,7 @@ function make(list: T[]): ReviewTrade[] {
         pnl: t.pnl,
         entry_price: 2000,
         stop_loss: t.sl === undefined ? 1990 : t.sl,
-        tags: t.tags ?? [],
+        tags: t.tags ?? (t.sl === null ? ["sl-none"] : []),
         opened_at: open.toISOString(),
         closed_at: new Date(open.getTime() + t.mins * 60_000).toISOString(),
       };
@@ -98,6 +98,25 @@ describe("monthly, weekly, after big days, stop loss coverage", () => {
     ]);
     expect(stopLossCoverage(mixed)).toEqual({ share: 0.5, without: 1, withoutNet: -20, withNet: 15, unknown: 1 });
     expect(notableTrades(mixed, null).best[0].notes).toContain("SL tidak tercatat");
+  });
+
+  it("keeps legacy empty SL fields unknown and does not infer SL compliance from a loss", () => {
+    const legacy = make([{ at: "2026-03-02T09:00", mins: 10, pnl: -20, sl: null, tags: [] }]);
+    expect(stopLossCoverage(legacy)).toMatchObject({ unknown: 1, without: 0 });
+    const worst = notableTrades(legacy, null).worst[0];
+    expect(worst.notes).toContain("SL tidak tercatat");
+    expect(worst.lesson).toContain("belum bisa dinilai");
+    expect(worst.lesson).not.toContain("sesuai SL");
+    expect(lastDayLesson(legacy, null, dayOf)!.lesson).toContain("belum bisa dinilai sepenuhnya");
+  });
+
+  it("uses explicit zero and an SL close reason as evidence without inventing a price", () => {
+    const explicit = make([
+      { at: "2026-03-02T09:00", mins: 10, pnl: -20, sl: null, tags: ["sl-none"] },
+      { at: "2026-03-03T09:00", mins: 10, pnl: -15, sl: null, tags: ["sl", "sl-unknown"] },
+    ]);
+    expect(stopLossCoverage(explicit)).toMatchObject({ unknown: 0, without: 1, withoutNet: -20, withNet: -15 });
+    expect(notableTrades(explicit, null).worst[1].notes).not.toContain("Tanpa SL");
   });
 
   it("finds the day after a big profit day", () => {
@@ -183,6 +202,17 @@ describe("checkPlan", () => {
     expect(withRate.verdict).toBe("stop");
     expect(withRate.risk).toBe(66667);
     expect(checkPlan({ ...base, balance: null }, money).verdict).toBe("unknown");
+  });
+
+  it("cannot approve unknown daily or recent-loss conditions; manual valid inputs restore evaluation", () => {
+    const unknown = checkPlan({ ...base, todayPnl: null, todayTrades: null, recentLossKnown: false }, money);
+    expect(unknown.verdict).toBe("unknown");
+    expect(unknown.perspectives[1].verdict).toBe("unknown");
+    expect(unknown.perspectives[2].verdict).toBe("unknown");
+    expect(checkPlan({ ...base, todayPnl: NaN, todayTrades: -1 }, money).verdict).toBe("unknown");
+    expect(checkPlan({ ...base, todayTrades: 1.5 }, money).verdict).toBe("unknown");
+    expect(checkPlan({ ...base, recentLossKnown: true }, money).verdict).toBe("ok");
+    expect(checkPlan({ ...base, todayPnl: -30, todayTrades: null, recentLossKnown: false }, money).verdict).toBe("stop");
   });
 
   it("stops when the daily limits are used up", () => {

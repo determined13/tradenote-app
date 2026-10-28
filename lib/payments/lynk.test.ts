@@ -67,8 +67,16 @@ describe("handleLynkEvent", () => {
 
   it("never grants without a product filter (protects against the Test URL sample)", async () => {
     const d = deps([]);
-    expect(await handleLynkEvent(parse(sample), d)).toBe("ignored_no_product_filter");
+    await expect(handleLynkEvent(parse(sample), d)).rejects.toThrow("LYNK_PRODUCTS");
     expect(d.grant).not.toHaveBeenCalled();
+  });
+
+  it("can retry a paid event after the product filter is configured", async () => {
+    const d = deps([]);
+    await expect(handleLynkEvent(parse(sample), d)).rejects.toThrow("LYNK_PRODUCTS");
+    d.allowedProducts = ["digital produk"];
+    expect(await handleLynkEvent(parse(sample), d)).toBe("license_created_email_sent");
+    expect(d.grant).toHaveBeenCalledTimes(1);
   });
 
   it("ignores other products, unsuccessful messages and other events", async () => {

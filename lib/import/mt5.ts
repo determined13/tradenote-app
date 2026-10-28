@@ -10,6 +10,20 @@ export const IMPORT_UTC_OFFSET = "+07:00";
 const nullableNumber = z.number().finite().nullable().optional().transform((v) => v ?? null);
 const nullableString = z.string().trim().nullable().optional().transform((v) => (v ? v : null));
 
+/** A stable closing-deal identity, retained when a position has several partial closes. */
+export const closedDealSchema = z.object({
+  ticket: z.string().regex(/^\d+$/),
+  volume: z.number().positive(),
+  open_price: z.number().positive(),
+  close_price: z.number().positive(),
+  open_time: z.string(),
+  close_time: z.string(),
+  profit: z.number().finite(),
+  swap: z.number().finite(),
+  commission: z.number().finite(),
+});
+export type ClosedDeal = z.infer<typeof closedDealSchema>;
+
 /** One closed position as Gemini reads it. */
 export const extractedTradeSchema = z.object({
   symbol: z.string().trim().min(1).max(32),
@@ -28,12 +42,18 @@ export const extractedTradeSchema = z.object({
     .nullable()
     .optional()
     .transform((v) => (v == null ? null : (String(v).match(/\d{3,}/)?.[0] ?? null))),
+  /** Position IDs and deal IDs belong to different namespaces in MT5. */
+  ticket_kind: z.enum(["position", "deal"]).nullable().optional(),
   stop_loss: nullableNumber,
   take_profit: nullableNumber,
   /** Which screenshot (1, 2, …) the trade was read from, when there are several. */
   image: z.number().int().positive().nullable().optional().transform((v) => v ?? null),
+  /** Assigned across the whole preview, before save requests are split into batches. */
+  occurrence: z.number().int().nonnegative().optional(),
   /** Why MT5 closed the position, when the report says so. */
   close_reason: z.enum(["stop-out", "sl", "tp"]).nullable().optional().transform((v) => v ?? null),
+  /** Known closing deals; absent for a position snapshot without a Deals table. */
+  closed_deals: z.array(closedDealSchema).optional(),
 });
 export type ExtractedTrade = z.infer<typeof extractedTradeSchema>;
 
@@ -51,9 +71,18 @@ export type ImportResult = {
 /** "2024.11.05 14:23:11" or "2024-11-05 14:23" → ISO string in WIB. */
 export function parseMt5Time(value: string | null): string | null {
   if (!value) return null;
-  const m = value.trim().match(/^(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  const m = value.trim().match(/^(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
   if (!m) return null;
   const [, y, mo, d, h, mi, s = "00"] = m;
+  const parts = [y, mo, d, h, mi, s].map(Number);
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(parts[0], parts[1] - 1, parts[2]);
+  calendar.setUTCHours(parts[3], parts[4], parts[5], 0);
+  if (
+    parts[0] < 1 || calendar.getUTCFullYear() !== parts[0] || calendar.getUTCMonth() !== parts[1] - 1 ||
+    calendar.getUTCDate() !== parts[2] || calendar.getUTCHours() !== parts[3] ||
+    calendar.getUTCMinutes() !== parts[4] || calendar.getUTCSeconds() !== parts[5]
+  ) return null;
   const pad = (x: string) => x.padStart(2, "0");
   const iso = `${y}-${pad(mo)}-${pad(d)}T${pad(h)}:${mi}:${pad(s)}${IMPORT_UTC_OFFSET}`;
   return Number.isNaN(Date.parse(iso)) ? null : iso;
@@ -86,6 +115,22 @@ export function importFingerprint(t: ExtractedTrade, closedAt: string, occurrenc
   return occurrence ? `${base}#${occurrence}` : base;
 }
 
+/** Recompute identity once for the whole input so batch boundaries cannot reset twins. */
+export function withImportOccurrences(trades: ExtractedTrade[]): ExtractedTrade[] {
+  const perImage = new Map<string, number>();
+  return trades.map((trade) => {
+    const closedAt = parseMt5Time(trade.close_time);
+    const openedAt = parseMt5Time(trade.open_time) ?? closedAt;
+    if (trade.ticket || !closedAt || !openedAt || Date.parse(openedAt) > Date.parse(closedAt)) {
+      return { ...trade, occurrence: undefined };
+    }
+    const key = `${trade.image ?? 0}|${importFingerprint(trade, closedAt)}`;
+    const occurrence = perImage.get(key) ?? 0;
+    perImage.set(key, occurrence + 1);
+    return { ...trade, occurrence };
+  });
+}
+
 export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): ImportResult {
   const rows: ImportRow[] = [];
   const rejected: ImportResult["rejected"] = [];
@@ -110,8 +155,8 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
     // trade seen in two overlapping screenshots gets the same fingerprint.
     const base = importFingerprint(trade, closedAt);
     const imageKey = `${trade.image ?? 0}|${base}`;
-    const occurrence = trade.ticket ? 0 : (perImage.get(imageKey) ?? 0);
-    perImage.set(imageKey, occurrence + 1);
+    const occurrence = trade.ticket ? 0 : (trade.occurrence ?? perImage.get(imageKey) ?? 0);
+    perImage.set(imageKey, Math.max(perImage.get(imageKey) ?? 0, occurrence + 1));
     const fingerprint = importFingerprint(trade, closedAt, occurrence);
     if (seen.has(fingerprint)) {
       merged++;
@@ -141,7 +186,10 @@ export function toTradeRows(trades: ExtractedTrade[], source: TradeSource): Impo
       ticket: trade.ticket,
       // Close reasons are kept as tags ("stop-out" for a margin stop-out), and
       // "sl-unknown" when the source does not show stop losses at all.
-      tags: [...(trade.close_reason ? [trade.close_reason] : []), ...(trade.stop_loss == null ? ["sl-unknown"] : [])],
+      tags: [
+        ...(trade.close_reason ? [trade.close_reason] : []),
+        ...(trade.stop_loss == null ? ["sl-unknown"] : trade.stop_loss === 0 ? ["sl-none"] : []),
+      ],
       source,
       import_fingerprint: fingerprint,
     });

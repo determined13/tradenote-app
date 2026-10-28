@@ -3,7 +3,7 @@
 // Pure functions, shared by the browser preview and the tests.
 
 import type { ImportResult } from "./mt5";
-import type { StatementResult } from "./statement";
+import type { ReportedTotalKind, StatementResult } from "./statement";
 
 /** What the reader knows about its source, beyond the trades themselves. */
 export type SourceFacts = {
@@ -16,15 +16,17 @@ export type SourceFacts = {
   unsupported: number;
   /** The total the report prints, when it prints one. */
   reportedNet: number | null;
+  reportedTotalKind?: ReportedTotalKind;
 };
 
 export function factsFromStatement(statement: StatementResult, invalid: number): SourceFacts {
   return {
     kind: statement.format,
-    invalid,
+    invalid: statement.invalid + invalid,
     unmatched: statement.unmatched,
     unsupported: statement.unsupported,
     reportedNet: statement.reportedNet,
+    reportedTotalKind: statement.reportedTotalKind,
   };
 }
 
@@ -42,7 +44,7 @@ export type ImportQuality = {
   /** Same trade read twice, kept once. */
   merged: number;
   /** Report total against the trades read; null when the source prints none. */
-  total: { reported: number; read: number; diff: number; matches: boolean } | null;
+  total: { reported: number; read: number; diff: number; kind: ReportedTotalKind; matches: boolean | null } | null;
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -65,8 +67,8 @@ export function importQuality(preview: ImportResult, facts: SourceFacts, exclude
   const reasons = new Map<string, number>();
   for (const r of preview.rejected) reasons.set(r.reason, (reasons.get(r.reason) ?? 0) + 1);
   for (const [reason, count] of reasons) add(skipped, count, reason.charAt(0).toLowerCase() + reason.slice(1));
-  add(skipped, facts.unmatched, "penutupan tanpa posisi pembuka di laporan ini (dibuka sebelum periode laporan)");
-  add(skipped, facts.unsupported, 'deal "in/out" (pembalikan posisi akun netting) belum bisa dibaca');
+  add(skipped, facts.unmatched, "penutupan yang belum bisa dipasangkan dengan posisi pembuka di laporan ini");
+  add(skipped, facts.unsupported, "deal yang identitas atau perubahan posisinya belum bisa dipastikan");
   add(skipped, excluded, "centangnya kamu hapus");
 
   const unknown: QualityLine[] = [];
@@ -80,13 +82,15 @@ export function importQuality(preview: ImportResult, facts: SourceFacts, exclude
 
   let total: ImportQuality["total"] = null;
   if (facts.reportedNet != null) {
-    // Reports print either the net result or the profit column alone; either may match.
+    // Never choose whichever result happens to match: a printed net result must
+    // include costs, and a label without a known basis cannot verify those costs.
     const net = round2(rows.reduce((s, r) => s + (r.pnl ?? 0), 0));
     const gross = round2(rows.reduce((s, r) => s + (r.pnl ?? 0) - (r.swap ?? 0) + (r.fees ?? 0), 0));
     const reported = round2(facts.reportedNet);
-    const read = Math.abs(reported - gross) < Math.abs(reported - net) ? gross : net;
+    const kind = facts.reportedTotalKind ?? "unknown";
+    const read = kind === "gross" ? gross : net;
     const diff = round2(reported - read);
-    total = { reported, read, diff, matches: Math.abs(diff) < 0.01 };
+    total = { reported, read, diff, kind, matches: kind === "unknown" && net !== gross ? null : Math.abs(diff) < 0.01 };
   }
 
   return { read: rows.length, selected: rows.length - excluded, skipped, unknown, merged: preview.merged, total };

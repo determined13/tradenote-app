@@ -19,9 +19,10 @@ const time = (iso: string) => Date.parse(iso);
 const closed = <T extends ReviewTrade>(ts: T[]) => ts.filter((t) => t.pnl != null && t.closed_at);
 
 export const isStopOut = (t: ReviewTrade) => t.tags?.includes("stop-out") ?? false;
-export const hasStopLoss = (t: ReviewTrade) => t.stop_loss != null && t.stop_loss > 0;
-/** False when the source (a Deals report, a collapsed screenshot) does not show stop losses. */
-export const stopLossKnown = (t: ReviewTrade) => !(t.tags?.includes("sl-unknown") ?? false);
+export const hasStopLoss = (t: ReviewTrade) => (t.stop_loss != null && t.stop_loss > 0) || (t.tags?.includes("sl") ?? false);
+/** A null legacy field is unknown. Only an observed price, SL close reason,
+ * or explicit zero/absence recorded by the importer establishes SL use. */
+export const stopLossKnown = (t: ReviewTrade) => hasStopLoss(t) || (t.tags?.includes("sl-none") ?? false);
 /** Known to have had no stop loss. Unknown is never counted as a rule break. */
 export const missingStopLoss = (t: ReviewTrade) => stopLossKnown(t) && !hasStopLoss(t);
 
@@ -91,6 +92,7 @@ function describe(
     if (pair.length) lesson = `Profit ini dibarengi posisi berlawanan; hasil gabungannya ${pairPnl! >= 0 ? "+" : ""}${pairPnl}. Nilai hasil satu ide secara utuh, bukan per tiket.`;
     else if (missingStopLoss(t)) lesson = "Profit tanpa stop loss belum membuktikan rencana risiko yang baik. Catat setupnya, lalu ulangi dengan SL terpasang.";
     else if (risky) lesson = `Profit ini datang dari kondisi berisiko (${notes.join(", ")}). Hasil bagus, tapi bukan pola untuk diulang.`;
+    else if (!stopLossKnown(t)) lesson = "Trade ini profit, tetapi data stop loss tidak tersedia. Lengkapi rencana risiko sebelum menilai apakah setup ini layak diulang.";
     else lesson = "Contoh yang layak diulang: catat setup, alasan entry dan cara keluarnya di jurnal.";
   } else if (isStopOut(t)) lesson = "Ditutup paksa broker karena margin tidak cukup. Batasi total lot terbuka supaya tidak sampai stop-out.";
   else if (pair.length) lesson = `Hedge tidak menghapus rugi; hasil gabungannya ${pairPnl! >= 0 ? "+" : ""}${pairPnl}. Lebih baik cut loss daripada membuka posisi lawan.`;
@@ -98,7 +100,8 @@ function describe(
   else if (overlot != null && t.quantity >= overlot - 1e-9) lesson = "Lot jauh di atas biasanya membuat rugi ini membesar. Pakai lot dari kalkulator risiko.";
   else if (t.emotion === "REVENGE TRADING") lesson = "Dibuka sesaat setelah rugi dengan lot lebih besar. Ambil jeda setelah loss.";
   else if (t.emotion === "FOMO / LAYERING") lesson = "Bagian dari posisi yang ditumpuk searah. Batasi jumlah posisi per simbol.";
-  else lesson = "Rugi sesuai SL adalah biaya trading yang wajar. Pastikan ukurannya sesuai rencana.";
+  else if (!stopLossKnown(t)) lesson = "Data stop loss tidak tersedia, jadi kepatuhan terhadap SL belum bisa dinilai. Cocokkan trade ini dengan rencana risikomu.";
+  else lesson = "Stop loss tercatat pada trade ini. Cocokkan harga keluar dan besarnya rugi dengan rencana risikomu.";
 
   return { trade: t, notes, pairPnl, lesson };
 }
@@ -255,12 +258,15 @@ export function lastDayLesson(trades: ReviewTrade[], overlot: number | null, day
   const costliest = [...breaks].filter((b) => b.pnl < 0).sort((a, b) => a.pnl - b.pnl)[0];
   // A rule broken on a profitable day is still a rule broken: profit is not proof of discipline.
   const mostFrequent = [...breaks].sort((a, b) => b.count - a.count)[0];
+  const unknownSl = today.filter((t) => !stopLossKnown(t)).length;
   const net = round2(sum(today.map((t) => t.pnl!)));
   const lesson = costliest
     ? RULE[costliest.label]
     : mostFrequent
       ? `Hasilnya tidak rugi, tapi ada ${mostFrequent.count} trade "${mostFrequent.label}". Profit tidak membuktikan disiplin. ${RULE[mostFrequent.label]}`
-      : net >= 0
+      : unknownSl > 0
+        ? `${unknownSl} trade tidak memiliki data stop loss. Disiplin risiko belum bisa dinilai sepenuhnya; lengkapi catatan SL dan periksa rencanamu.`
+        : net >= 0
         ? "Hari yang disiplin. Ulangi persiapan dan aturan yang sama, termasuk batas harian."
         : "Rugi tanpa pelanggaran aturan adalah bagian dari trading. Tetap pada batas harian dan jangan menambah lot untuk mengejar.";
   return { day, trades: today.length, net, breaks, lesson };

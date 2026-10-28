@@ -61,8 +61,8 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
   // - `pending` holds earlier trades that have not closed yet at the current
   //   open time, smallest close time first; `lastClosed` is the latest one
   //   that has closed by then.
-  // - `sides` remembers, per symbol + direction, the last entry time and how
-  //   long earlier positions stay open.
+  // - `sides` remembers the last entry and a lazily pruned heap of still-open
+  //   entries. A closed recent entry must never stand in for an older open one.
   const pending = new MinHeap<{ closeMs: number; index: number }>((a, b) => a.closeMs - b.closeMs || a.index - b.index);
   let lastClosed: { closeMs: number; index: number } | null = null;
   const sides = new Map<string, Side>();
@@ -77,14 +77,17 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
     }
     const key = `${trade.symbol}\u0000${trade.direction}`;
     const side = sides.get(key);
+    while (side?.active.size && side.active.peek()!.closeMs <= openedAt) side.active.pop();
     const result = label(trade, openedAt, lastClosed ? sorted[lastClosed.index] : null, side);
 
     if (trade.closed_at) pending.push({ closeMs: time(trade.closed_at), index });
     const closeMs = trade.closed_at ? time(trade.closed_at) : Infinity;
+    const active = side?.active ?? new MinHeap<{ closeMs: number; index: number }>((a, b) => b.index - a.index);
+    if (closeMs > openedAt) active.push({ closeMs, index });
     sides.set(key, {
       lastEntryMs: openedAt,
       lastEntryPrice: trade.entry_price,
-      openUntilMs: Math.max(side?.openUntilMs ?? -Infinity, closeMs),
+      active,
     });
     return result;
   });
@@ -106,12 +109,12 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
         };
       }
     }
-    if (side && side.openUntilMs > openedAt) {
+    if (side?.active.size) {
       return {
         ...trade,
         emotion: "FOMO / LAYERING",
         emotionReason: `Menumpuk posisi ${trade.symbol} saat posisi sebelumnya masih terbuka`,
-        emotionMeta: { stacked: true, previousEntryPrice: side.lastEntryPrice },
+        emotionMeta: { stacked: true, previousEntryPrice: sorted[side.active.peek()!.index].entry_price },
       };
     }
     if (side && openedAt - side.lastEntryMs <= rules.layeringWindowMinutes * MINUTE) {
@@ -126,7 +129,7 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
   }
 }
 
-type Side = { lastEntryMs: number; lastEntryPrice?: number; openUntilMs: number };
+type Side = { lastEntryMs: number; lastEntryPrice?: number; active: MinHeap<{ closeMs: number; index: number }> };
 
 /** Small binary heap (smallest first). */
 class MinHeap<T> {

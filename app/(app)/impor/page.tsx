@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
+import { requireUser } from "@/lib/auth";
 import { ImportClient } from "./import-client";
 
 export const metadata: Metadata = { title: "Impor trade · TradeNote" };
@@ -17,11 +19,18 @@ export default function ImporPage() {
           kamu cek sebentar, lalu simpan. Tidak perlu ketik satu per satu.
         </p>
       </header>
-      <ImportClient />
+      <Suspense fallback={<p className="text-sm text-muted">Menyiapkan impor…</p>}>
+        <UserImport />
+      </Suspense>
       <p className="text-xs text-muted">
         Tips: di MT5 HP buka History → Posisi, lalu ketuk tiap trade agar waktu buka, S/L dan ID posisi ikut terlihat.
         Jam dibaca apa adanya, sama seperti yang tampil di MT5 (jam server broker).
       </p>
     </div>
   );
+}
+
+async function UserImport() {
+  const { user } = await requireUser();
+  return <ImportClient userScope={user.id} />;
 }

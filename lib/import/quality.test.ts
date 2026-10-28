@@ -35,7 +35,7 @@ describe("reported totals", () => {
     const statement = parseStatement(hf)!;
     expect(statement.reportedNet).toBe(-1691.48);
     const q = importQuality(toTradeRows(statement.trades, "broker_report"), factsFromStatement(statement, 0), 0);
-    expect(q.total).toEqual({ reported: -1691.48, read: -1691.48, diff: 0, matches: true });
+    expect(q.total).toEqual({ reported: -1691.48, read: -1691.48, diff: 0, kind: "unknown", matches: true });
     expect(q.unknown).toEqual([{ count: 31, text: "SL tidak ada di laporan Deals, jadi tidak dinilai soal SL" }]);
   });
 
@@ -49,12 +49,49 @@ describe("reported totals", () => {
 });
 
 describe("importQuality", () => {
-  it("says when the total does not match, using the net or the profit column", () => {
+  it("checks the declared total basis instead of choosing a matching number", () => {
     const preview = toTradeRows([trade], "broker_report"); // net 10 - 1 - 0.5 = 8.5, profit column 10
-    expect(importQuality(preview, facts({ reportedNet: 8.5 }), 0).total?.matches).toBe(true);
-    expect(importQuality(preview, facts({ reportedNet: 10 }), 0).total?.matches).toBe(true);
-    expect(importQuality(preview, facts({ reportedNet: 20 }), 0).total).toEqual({ reported: 20, read: 10, diff: 10, matches: false });
+    expect(importQuality(preview, facts({ reportedNet: 8.5, reportedTotalKind: "net" }), 0).total?.matches).toBe(true);
+    expect(importQuality(preview, facts({ reportedNet: 10, reportedTotalKind: "gross" }), 0).total?.matches).toBe(true);
+    expect(importQuality(preview, facts({ reportedNet: 10, reportedTotalKind: "net" }), 0).total).toEqual({ reported: 10, read: 8.5, diff: 1.5, kind: "net", matches: false });
+    expect(importQuality(preview, facts({ reportedNet: 10 }), 0).total?.matches).toBeNull();
+    expect(importQuality(preview, facts({ reportedNet: 8.5 }), 0).total?.matches).toBeNull();
     expect(importQuality(preview, facts(), 0).total).toBeNull();
+  });
+
+  it("retains a printed net label through parsing and refuses a gross-only match", () => {
+    const report = [
+      "Time\tPosition\tSymbol\tType\tVolume\tPrice\tS / L\tT / P\tTime\tPrice\tCommission\tSwap\tProfit",
+      "2026.10.22 09:00:00\t1001\tXAUUSD\tbuy\t0.01\t2000\t1990\t\t2026.10.22 09:30:00\t2010\t-0.5\t-1\t10",
+      "Total Net Profit:\t10",
+    ].join("\n");
+    const statement = parseStatement(report)!;
+    expect(statement.reportedTotalKind).toBe("net");
+    expect(importQuality(toTradeRows(statement.trades, "broker_report"), factsFromStatement(statement, 0), 0).total)
+      .toMatchObject({ reported: 10, read: 8.5, diff: 1.5, kind: "net", matches: false });
+  });
+
+  it("counts malformed source rows before schema validation, including an entirely invalid table", () => {
+    const header = "Time\tPosition\tSymbol\tType\tVolume\tPrice\tS / L\tT / P\tTime\tPrice\tCommission\tSwap\tProfit";
+    const valid = "2026.10.22 09:00:00\t1001\tXAUUSD\tbuy\t0.01\t2000\t1990\t\t2026.10.22 09:30:00\t2010\t0\t0\t10";
+    const malformed = valid.replace("1001", "1002").replace("\t2000\t", "\tUNREADABLE\t");
+    for (const rows of [[valid, malformed], [malformed]]) {
+      const statement = parseStatement([header, ...rows].join("\n"))!;
+      expect(statement.invalid).toBe(1);
+      const facts = factsFromStatement(statement, 0);
+      expect(importQuality(toTradeRows(statement.trades, "broker_report"), facts, 0).skipped)
+        .toEqual([{ count: 1, text: "baris tidak lengkap (harga, lot atau simbol tidak terbaca)" }]);
+      expect(factsFromStatement(statement, 2).invalid).toBe(3);
+    }
+  });
+
+  it("counts an unreadable opening timestamp instead of dropping the row before parsing", () => {
+    const statement = parseStatement([
+      "Time\tPosition\tSymbol\tType\tVolume\tPrice\tTime\tPrice\tProfit",
+      "UNREADABLE\t1001\tXAUUSD\tbuy\t0.1\t2650\t2026.10.22 09:30:00\t2651\t10",
+    ].join("\n"))!;
+    expect(statement).toMatchObject({ format: "positions", trades: [], invalid: 1 });
+    expect(factsFromStatement(statement, 0).invalid).toBe(1);
   });
 
   it("lists what was skipped and why", () => {
@@ -64,8 +101,8 @@ describe("importQuality", () => {
     expect(q.skipped).toEqual([
       { count: 2, text: "baris tidak lengkap (harga, lot atau simbol tidak terbaca)" },
       { count: 1, text: "waktu tutup tidak terbaca" },
-      { count: 1, text: "penutupan tanpa posisi pembuka di laporan ini (dibuka sebelum periode laporan)" },
-      { count: 1, text: 'deal "in/out" (pembalikan posisi akun netting) belum bisa dibaca' },
+      { count: 1, text: "penutupan yang belum bisa dipasangkan dengan posisi pembuka di laporan ini" },
+      { count: 1, text: "deal yang identitas atau perubahan posisinya belum bisa dipastikan" },
       { count: 1, text: "centangnya kamu hapus" },
     ]);
   });

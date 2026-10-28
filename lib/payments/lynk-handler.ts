@@ -1,6 +1,6 @@
 import "server-only";
 
-import type { GrantInput } from "./licenses";
+import { RetryLaterError, type GrantInput } from "./licenses";
 import { hasAllowedProduct, lynkBuyerEmail, lynkProductNames, type LynkEvent } from "./lynk";
 
 export const LYNK_SOURCE = "lynk";
@@ -19,8 +19,7 @@ export async function handleLynkEvent(event: LynkEvent, deps: LynkDeps): Promise
 
   // Required, so the dashboard's "Test URL" sample (and other products) never create a license.
   if (!deps.allowedProducts.length) {
-    console.warn("Lynk.id payment ignored: set LYNK_PRODUCTS to the product title or item uuid of TradeNote");
-    return "ignored_no_product_filter";
+    throw new RetryLaterError("LYNK_PRODUCTS is required before processing paid orders");
   }
   if (!hasAllowedProduct(event, deps.allowedProducts)) return "ignored_other_product";
 

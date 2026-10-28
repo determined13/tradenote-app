@@ -10,6 +10,11 @@ const CURRENCIES = [
   ["USC", "USC (cent)"],
   ["IDR", "IDR (Rupiah)"],
 ] as const;
+const BROKER_OFFSETS = Array.from({ length: 105 }, (_, index) => -720 + index * 15);
+function offsetLabel(minutes: number) {
+  const absolute = Math.abs(minutes);
+  return `UTC${minutes < 0 ? "−" : "+"}${String(Math.floor(absolute / 60)).padStart(2, "0")}:${String(absolute % 60).padStart(2, "0")}`;
+}
 
 export function AccountsSection({ accounts, tradeCounts }: { accounts: TradingAccount[]; tradeCounts: Record<string, number> }) {
   const [adding, setAdding] = useState(accounts.length === 0);
@@ -77,6 +82,12 @@ function AccountForm({ account, tradeCount = 0, onDone }: { account?: TradingAcc
         </Field>
         <Field label="Batas rugi harian" hint="Kosongkan jika tidak dipakai">
           <input name="max_daily_loss" inputMode="decimal" defaultValue={account?.max_daily_loss ?? ""} placeholder="50" className="input num" />
+        </Field>
+        <Field label="Jam server broker (UTC)" hint="Cek selisih jam MT5 dengan UTC. Perbarui jika broker mengganti jam musim panas. Riwayat impor tetap memakai jam MT5.">
+          <select name="broker_utc_offset_minutes" defaultValue={account?.broker_utc_offset_minutes ?? ""} className="input">
+            <option value="">Belum diketahui</option>
+            {BROKER_OFFSETS.map((offset) => <option key={offset} value={offset}>{offsetLabel(offset)}{offset === 420 ? " (WIB)" : ""}</option>)}
+          </select>
         </Field>
         <div className="flex flex-wrap items-center gap-3 sm:col-span-2 lg:col-span-4 lg:justify-end lg:self-end">
           {state.ok && !pending && <span role="status" className="text-sm text-profit">Tersimpan.</span>}

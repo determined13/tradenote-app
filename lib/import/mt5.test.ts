@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractedTradeSchema, inferMarket, parseMt5Time, toTradeRows, type ExtractedTrade } from "./mt5";
+import { extractedTradeSchema, inferMarket, parseMt5Time, toTradeRows, withImportOccurrences, type ExtractedTrade } from "./mt5";
 
 const base: ExtractedTrade = extractedTradeSchema.parse({
   symbol: "XAUUSD",
@@ -27,6 +27,12 @@ describe("parseMt5Time", () => {
   it("returns null for junk", () => {
     expect(parseMt5Time("kemarin")).toBeNull();
     expect(parseMt5Time(null)).toBeNull();
+  });
+  it("rejects calendar rollovers, invalid clock values and trailing junk", () => {
+    for (const value of ["2026.02.31 14:00:00", "2025.02.29 14:00:00", "2026.04.31 14:00:00", "2026.10.22 24:00:00", "2026.10.22 14:00:60", "2026.10.22 14:00 junk"]) {
+      expect(parseMt5Time(value)).toBeNull();
+    }
+    expect(parseMt5Time("2024.02.29 14:00:00")).toBe("2024-02-29T14:00:00+07:00");
   });
 });
 
@@ -93,7 +99,26 @@ describe("toTradeRows", () => {
 
   it("tags trades whose source does not show a stop loss (audit #11)", () => {
     expect(toTradeRows([{ ...base, stop_loss: null }], "broker_report").rows[0].tags).toEqual(["sl-unknown"]);
-    expect(toTradeRows([{ ...base, stop_loss: 0 }], "broker_report").rows[0]).toMatchObject({ stop_loss: null, tags: [] });
+    expect(toTradeRows([{ ...base, stop_loss: 0 }], "broker_report").rows[0]).toMatchObject({ stop_loss: null, tags: ["sl-none"] });
+  });
+
+  it("keeps unticketed twins distinct across save batches and recomputes stale occurrences", () => {
+    const noTicket = { ...base, ticket: null, image: 1 };
+    const trades = withImportOccurrences([
+      ...Array.from({ length: 999 }, (_, i) => ({ ...base, ticket: String(100000 + i) })),
+      { ...noTicket, occurrence: 9 }, { ...noTicket, occurrence: 9 },
+    ]);
+    const all = toTradeRows(trades, "screenshot").rows;
+    const batches = [trades.slice(0, 1000), trades.slice(1000)].flatMap((batch) => toTradeRows(batch, "screenshot").rows);
+    expect(trades.slice(-2).map((trade) => trade.occurrence)).toEqual([0, 1]);
+    expect(batches.map((row) => row.import_fingerprint)).toEqual(all.map((row) => row.import_fingerprint));
+    expect(new Set(batches.map((row) => row.import_fingerprint)).size).toBe(1001);
+    const excludedFirstTwin = all[999].import_fingerprint;
+    const selected = new Set(all.filter((row) => row.import_fingerprint !== excludedFirstTwin).map((row) => row.import_fingerprint));
+    const saved = batches.filter((row) => selected.has(row.import_fingerprint));
+    expect(saved).toHaveLength(1000);
+    expect(saved.at(-1)?.import_fingerprint).toBe(all[1000].import_fingerprint);
+    expect(saved.some((row) => row.import_fingerprint === excludedFirstTwin)).toBe(false);
   });
 
   it("rejects trades with unreadable or impossible times", () => {

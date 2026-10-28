@@ -34,7 +34,7 @@ function make(list: T[]): InsightTrade[] {
       pnl: t.pnl,
       entry_price: t.price ?? 2000,
       stop_loss: t.sl === undefined ? 1990 : t.sl,
-      tags: t.tags ?? [],
+      tags: t.tags ?? (t.sl === null ? ["sl-none"] : []),
       opened_at: open.toISOString(),
       closed_at: new Date(open.getTime() + t.mins * 60_000).toISOString(),
     };
@@ -53,6 +53,17 @@ function calm(n: number, pnl: (i: number) => number, symbol = "EURUSD") {
 }
 
 describe("buildInsights", () => {
+  it("does not claim averaging down against a position that already closed", () => {
+    const history = make([
+      ...calm(10, () => 1),
+      { at: "2026-04-01T09:00", mins: 60, pnl: 1, price: 2000 },
+      { at: "2026-04-01T09:10", mins: 5, pnl: 1, price: 2100 },
+      { at: "2026-04-01T09:20", mins: 10, pnl: -10, price: 2050 },
+    ]);
+    const layering = buildInsights(history, opts).find((insight) => insight.id === "layering")!;
+    expect(layering.finding).toContain("menumpuk");
+    expect(layering.finding).not.toContain("averaging down");
+  });
   it("needs at least 10 closed trades", () => {
     expect(buildInsights(make(calm(5, () => 5)), opts)).toEqual([]);
   });

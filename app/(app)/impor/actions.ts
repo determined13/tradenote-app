@@ -19,9 +19,12 @@ import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } fr
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
 import { factsFromStatement, type SourceFacts } from "@/lib/import/quality";
 import { parseStatement } from "@/lib/import/statement";
+import { ImportConflictError, planTradeImport } from "@/lib/import/reconcile";
+import type { Json } from "@/lib/types/database";
+import type { Trade } from "@/lib/types/trade";
 
 export type ReadResult =
-  | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[]; facts: SourceFacts } & Omit<ExtractResult, "detected">)
+  | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[]; facts: SourceFacts } & ExtractResult)
   /** `retryAfterSec`: how long the read button waits, so retries do not burn AI quota. */
   | { ok: false; error: string; retryAfterSec?: number };
 
@@ -77,7 +80,7 @@ async function suggestFor(detected: DetectedAccount, symbols: string[]) {
 /** Adds the suggested account to a successful read. */
 async function withAccount(result: ExtractResult, facts: SourceFacts): Promise<ReadResult> {
   const { account, accounts } = await suggestFor(result.detected, result.trades.map((t) => t.symbol));
-  return { ok: true, trades: result.trades, invalid: result.invalid, note: result.note, account, accounts, facts };
+  return { ok: true, ...result, account, accounts, facts };
 }
 
 /** Facts for a read where only the AI saw the source. */
@@ -237,11 +240,11 @@ const saveInput = z.object({
 });
 
 export type SaveResult =
-  | { ok: true; inserted: number; duplicates: number; accountId: string }
+  | { ok: true; inserted: number; updated: number; duplicates: number; accountId: string }
   | { ok: false; error: string };
 
 export async function simpanImpor(input: z.input<typeof saveInput>): Promise<SaveResult> {
-  const { user, supabase } = await requireUser();
+  const { supabase } = await requireUser();
 
   const parsed = saveInput.safeParse(input);
   if (!parsed.success) return { ok: false, error: "Data impor tidak valid." };
@@ -249,30 +252,51 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
   // Rebuild rows on the server; never trust rows built in the browser.
   const keep = new Set(parsed.data.include);
   const rows = toTradeRows(parsed.data.trades, parsed.data.source)
-    .rows.filter((row) => keep.has(row.import_fingerprint!))
-    .map((row) => ({ ...row, user_id: user.id }));
+    .rows.filter((row) => keep.has(row.import_fingerprint!));
   if (rows.length === 0) return { ok: false, error: "Tidak ada trade yang dipilih." };
 
   const accountId = await resolveAccount(supabase, parsed.data.account);
   if (!accountId) return { ok: false, error: "Akun trading tidak ditemukan atau gagal dibuat." };
 
-  const withAccount = rows.map((row) => ({ ...row, account_id: accountId }));
-  const save = (onConflict: string) =>
-    supabase.from("trades").upsert(withAccount, { onConflict, ignoreDuplicates: true }).select("id");
-  // Duplicates are per trading account (two accounts can share ticket numbers).
-  let { data, error } = await save("user_id,account_id,import_fingerprint");
-  if (error?.code === "42P10") {
-    // The 2026-10-26 migration has not been run yet: use the old per-user index.
-    ({ data, error } = await save("user_id,import_fingerprint"));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { data: version, error: versionError } = await supabase.from("trading_accounts")
+      .select("trade_revision").eq("id", accountId).single();
+    if (versionError) return { ok: false, error: "Penyimpanan impor belum siap. Admin perlu menjalankan migrasi 27 Oktober 2026; batch ini tidak disimpan." };
+    const existing: Trade[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase.from("trades").select("*")
+        .eq("account_id", accountId).order("id").range(from, from + 999);
+      if (error) return { ok: false, error: "Riwayat akun gagal dibaca. Tidak ada trade batch ini yang disimpan." };
+      existing.push(...data);
+      if (data.length < 1000) break;
+    }
+    let plan;
+    try {
+      plan = planTradeImport(parsed.data.trades, parsed.data.source, parsed.data.include, existing);
+    } catch (error) {
+      if (error instanceof ImportConflictError) return { ok: false, error: error.message };
+      console.error("Import reconciliation failed", error);
+      return { ok: false, error: "Data impor tidak bisa dicocokkan dengan riwayat. Tidak ada data batch ini yang diubah." };
+    }
+    // Even a no-op plan must validate the account revision: another tab could
+    // have deleted or changed those apparent duplicates after our read.
+    const { error } = await supabase.rpc("apply_trade_import", {
+      account: accountId,
+      expected_revision: version.trade_revision ?? 0,
+      changes: plan.changes as unknown as Json,
+      removals: plan.removals as unknown as Json,
+    });
+    if (!error) {
+      revalidatePath("/", "layout");
+      return { ok: true, inserted: plan.inserted, updated: plan.updated, duplicates: plan.duplicates, accountId };
+    }
+    if (["40001", "40P01", "23505"].includes(error.code) && attempt === 0) continue;
+    console.error("Saving reconciled imports failed", error);
+    return { ok: false, error: ["PGRST202", "42883", "55000"].includes(error.code)
+      ? "Penyimpanan impor perlu diperbarui oleh admin. Jalankan migrasi 27 Oktober 2026 terlebih dahulu; tidak ada trade batch ini yang diubah."
+      : "Gagal menyimpan trade. Batch ini dibatalkan seluruhnya; silakan coba lagi." };
   }
-  if (error) {
-    console.error("Saving imported trades failed", error);
-    return { ok: false, error: "Gagal menyimpan trade. Coba lagi." };
-  }
-
-  revalidatePath("/", "layout");
-  const inserted = data?.length ?? 0;
-  return { ok: true, inserted, duplicates: rows.length - inserted, accountId };
+  return { ok: false, error: "Riwayat berubah saat impor berlangsung. Coba lagi." };
 }
 
 type Supabase = Awaited<ReturnType<typeof requireUser>>["supabase"];

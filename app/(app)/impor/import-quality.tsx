@@ -25,6 +25,7 @@ export function ImportQualityCard({
 }) {
   const skipped = totalOf(quality.skipped);
   const { total } = quality;
+  const totalLabel = total?.kind === "net" ? "net" : total?.kind === "gross" ? "sebelum biaya" : "terbaca";
 
   return (
     <div className="flex flex-col gap-3 border-b border-border px-4 py-3">
@@ -59,10 +60,10 @@ export function ImportQualityCard({
         {total ? (
           <Tile
             label="Total vs laporan"
-            value={total.matches ? "Cocok" : formatSigned(total.diff)}
-            icon={total.matches ? <CircleCheck className="size-4" /> : <TriangleAlert className="size-4" />}
-            tone={total.matches ? "text-profit" : "text-warn"}
-            hint={total.matches ? `laporan ${formatSigned(total.reported)}` : `selisih · laporan ${formatSigned(total.reported)} · terbaca ${formatSigned(total.read)}`}
+            value={total.matches == null ? "Belum bisa dicek" : total.matches ? "Cocok" : formatSigned(total.diff)}
+            icon={total.matches == null ? <Info className="size-4" /> : total.matches ? <CircleCheck className="size-4" /> : <TriangleAlert className="size-4" />}
+            tone={total.matches == null ? "text-muted" : total.matches ? "text-profit" : "text-warn"}
+            hint={total.matches == null ? "laporan tidak menjelaskan apakah totalnya sudah termasuk biaya" : total.matches ? `total ${totalLabel} · laporan ${formatSigned(total.reported)}` : `selisih ${totalLabel} · laporan ${formatSigned(total.reported)} · terbaca ${formatSigned(total.read)}`}
           />
         ) : (
           <Tile
@@ -83,7 +84,7 @@ export function ImportQualityCard({
               {count.format(quality.merged)} trade muncul di lebih dari satu screenshot, disimpan sekali.
             </p>
           )}
-          {total && !total.matches && (
+          {total && total.matches === false && (
             <p className="flex gap-1.5 text-warn">
               <TriangleAlert className="mt-px size-3.5 shrink-0" />
               {skipped

@@ -113,6 +113,104 @@ describe("parseStatement: audit regressions", () => {
     expect(fp(fromDeals)).toBe("T:2001");
   });
 
+  it("retains stable closing components for initial, complete and disjoint partial imports", () => {
+    const opening = ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.2", "2650", "2001", "-2", "0", "0", "0", "", ""];
+    const first = ["2026.10.22 09:10:00", "1002", "XAUUSD", "sell", "out", "0.1", "2651", "2002", "-0.5", "0", "0", "10", "", ""];
+    const second = ["2026.10.22 09:20:00", "1003", "XAUUSD", "sell", "out", "0.1", "2653", "2003", "-0.5", "0", "0", "30", "", ""];
+    const initial = parseStatement(deals(opening, first))!.trades[0];
+    const complete = parseStatement(deals(opening, first, second))!.trades[0];
+    const disjoint = parseStatement(deals(opening, second))!.trades[0];
+    expect([initial.ticket, complete.ticket, disjoint.ticket]).toEqual(["2001", "2001", "2001"]);
+    expect(initial.closed_deals).toEqual([expect.objectContaining({ ticket: "1002", volume: 0.1, profit: 10, commission: -1.5 })]);
+    expect(complete.closed_deals?.map((d) => d.ticket)).toEqual(["1002", "1003"]);
+    expect(disjoint.closed_deals).toEqual([complete.closed_deals![1]]);
+    // Old imports used these closing IDs, so reconciliation can find both aliases.
+    expect(complete.closed_deals?.map((d) => `T:${d.ticket}`)).toEqual(["T:1002", "T:1003"]);
+    expect(extractedTradeSchema.parse(complete).closed_deals).toEqual(complete.closed_deals);
+    expect(parseStatement(deals(opening, first, first, second))!.trades[0]).toEqual(complete);
+  });
+
+  it("attaches known closing identities to Positions without requiring a Deals table for snapshots", () => {
+    const positions = [
+      t(["Time", "Position", "Symbol", "Type", "Volume", "Price", "S / L", "T / P", "Time", "Price", "Commission", "Swap", "Profit"]),
+      t(["2026.10.22 09:00:00", "2001", "XAUUSD", "buy", "0.1", "2650", "", "", "2026.10.22 09:10:00", "2651", "0", "0", "10"]),
+    ].join("\n");
+    const details = deals(
+      ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.1", "2650", "2001", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:10:00", "1002", "XAUUSD", "sell", "out", "0.1", "2651", "2002", "0", "0", "0", "10", "", ""],
+    );
+    expect(parseStatement(positions)!.trades[0].closed_deals).toBeUndefined();
+    expect(parseStatement(`${positions}\nDeals\n${details}`)!.trades[0].closed_deals?.map((d) => d.ticket)).toEqual(["1002"]);
+  });
+
+  it("uses authoritative position snapshots to identify converted-currency deals", () => {
+    const positions = [
+      t(["Time", "Position", "Symbol", "Type", "Volume", "Price", "Time", "Price", "Commission", "Swap", "Profit"]),
+      t(["2026.10.22 09:00:00", "2001", "EURJPY", "buy", "0.1", "160", "2026.10.22 09:30:00", "162", "0", "0", "17.32"]),
+      t(["2026.10.22 09:05:00", "2002", "EURJPY", "buy", "0.1", "161", "2026.10.22 09:30:00", "162", "0", "0", "8.66"]),
+    ].join("\n");
+    const details = deals(
+      ["2026.10.22 09:00:00", "1001", "EURJPY", "buy", "in", "0.1", "160", "2001", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:05:00", "1002", "EURJPY", "buy", "in", "0.1", "161", "2002", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:30:00", "1003", "EURJPY", "sell", "out", "0.1", "162", "2003", "0", "0", "0", "17.32", "", ""],
+      ["2026.10.22 09:30:00", "1004", "EURJPY", "sell", "out", "0.1", "162", "2004", "0", "0", "0", "8.66", "", ""],
+    );
+    const result = parseStatement(`${positions}\nDeals\n${details}`)!;
+    expect(result.trades.map((trade) => trade.closed_deals?.map((deal) => deal.ticket))).toEqual([["1003"], ["1004"]]);
+  });
+
+  it("omits full deal evidence that contradicts a Positions snapshot's money", () => {
+    const positions = (profit: string, commission = "0") => [
+      t(["Time", "Position", "Symbol", "Type", "Volume", "Price", "Time", "Price", "Commission", "Swap", "Profit"]),
+      t(["2026.10.22 09:00:00", "2001", "XAUUSD", "buy", "0.1", "2650", "2026.10.22 09:10:00", "2651", commission, "0", profit]),
+    ].join("\n");
+    const details = deals(
+      ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.1", "2650", "2001", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:10:00", "1002", "XAUUSD", "sell", "out", "0.1", "2651", "2002", "0", "0", "0", "10", "", ""],
+    );
+    for (const snapshot of [positions("20"), positions("10", "-1")]) {
+      const result = parseStatement(`${snapshot}\nDeals\n${details}`)!;
+      expect(result.trades[0].closed_deals).toBeUndefined();
+      expect(result.trades).toHaveLength(1);
+      expect(result.invalid).toBe(0);
+    }
+  });
+
+  it("keeps partial coverage and a different displayed last-exit price as snapshot evidence", () => {
+    const positions = [
+      t(["Time", "Position", "Symbol", "Type", "Volume", "Price", "Time", "Price", "Commission", "Swap", "Profit"]),
+      t(["2026.10.22 09:00:00", "2001", "XAUUSD", "buy", "0.2", "2650", "2026.10.22 09:20:00", "2653", "0", "0", "40"]),
+    ].join("\n");
+    const opening = ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.2", "2650", "2001", "0", "0", "0", "0", "", ""];
+    const first = ["2026.10.22 09:10:00", "1002", "XAUUSD", "sell", "out", "0.1", "2651", "2002", "0", "0", "0", "10", "", ""];
+    const last = ["2026.10.22 09:20:00", "1003", "XAUUSD", "sell", "out", "0.1", "2653", "2003", "0", "0", "0", "30", "", ""];
+    const partial = parseStatement(`${positions}\nDeals\n${deals(opening, first)}`)!.trades[0];
+    const complete = parseStatement(`${positions}\nDeals\n${deals(opening, first, last)}`)!.trades[0];
+    expect(partial.closed_deals?.map((deal) => deal.ticket)).toEqual(["1002"]);
+    expect(complete.closed_deals?.map((deal) => deal.ticket)).toEqual(["1002", "1003"]);
+    expect(complete.close_price).toBe(2653);
+  });
+
+  it("reports malformed deal values before discarding them", () => {
+    const result = parseStatement(deals(
+      ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.1", "2650", "2001", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:05:00", "1002", "XAUUSD", "sell", "out", "0.1", "BROKEN", "2002", "0", "0", "0", "10", "", ""],
+      ["2026.10.22 09:10:00", "1003", "XAUUSD", "sell", "out", "0.1", "2651", "2003", "0", "0", "0", "10", "", ""],
+    ))!;
+    expect(result).toMatchObject({ invalid: 1, unmatched: 0, unsupported: 0 });
+    expect(result.trades).toHaveLength(1);
+  });
+
+  it("keeps fractional opening costs in components until partial closes are summed", () => {
+    const result = parseStatement(deals(
+      ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.3", "2650", "2001", "-0.01", "0", "0", "0", "", ""],
+      ...[1, 2, 3].map((i) => [`2026.10.22 09:${i}0:00`, String(1001 + i), "XAUUSD", "sell", "out", "0.1", "2651", String(2001 + i), "0", "0", "0", "10", "", ""]),
+    ))!.trades[0];
+    const costs = result.closed_deals!.reduce((sum, deal) => sum + deal.commission, 0);
+    expect(Math.round(costs * 100) / 100).toBe(-0.01);
+    expect(result.commission).toBe(-0.01);
+  });
+
   it("rebuilds a netting close of several opens (#7)", () => {
     const r = parseStatement(
       deals(
@@ -123,6 +221,31 @@ describe("parseStatement: audit regressions", () => {
     )!;
     expect(r.unmatched).toBe(0);
     expect(r.trades).toEqual([expect.objectContaining({ volume: 0.2, open_price: 2651, open_time: "2026.10.22 09:00:00", profit: 80 })]);
+    expect(r.trades[0].closed_deals).toEqual([expect.objectContaining({ ticket: "3", volume: 0.2, open_price: 2651, profit: 80 })]);
+  });
+
+  it("keeps a declared netting position and average entry through partial closes", () => {
+    const report = "Account: 5566778 (USD, Netting)\n" + deals(
+      ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.1", "2650", "2001", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:05:00", "1002", "XAUUSD", "buy", "in", "0.1", "2652", "2002", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:10:00", "1003", "XAUUSD", "sell", "out", "0.1", "2653", "2003", "0", "0", "0", "20", "", ""],
+      ["2026.10.22 09:20:00", "1004", "XAUUSD", "sell", "out", "0.1", "2654", "2004", "0", "0", "0", "30", "", ""],
+    );
+    const result = parseStatement(report)!;
+    expect(result).toMatchObject({ unmatched: 0, unsupported: 0 });
+    expect(result.trades).toEqual([expect.objectContaining({ ticket: "2001", volume: 0.2, open_price: 2651, profit: 50 })]);
+    expect(result.trades[0].closed_deals?.map((d) => ({ ticket: d.ticket, open_price: d.open_price }))).toEqual([
+      { ticket: "1003", open_price: 2651 }, { ticket: "1004", open_price: 2651 },
+    ]);
+  });
+
+  it("reports ambiguous partial netting instead of inventing different position identities", () => {
+    const r = parseStatement(deals(
+      ["2026.10.22 09:00:00", "1001", "XAUUSD", "buy", "in", "0.1", "2650", "2001", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:05:00", "1002", "XAUUSD", "buy", "in", "0.1", "2652", "2002", "0", "0", "0", "0", "", ""],
+      ["2026.10.22 09:10:00", "1003", "XAUUSD", "sell", "out", "0.1", "2653", "2003", "0", "0", "0", "20", "", ""],
+    ))!;
+    expect(r).toMatchObject({ trades: [], unsupported: 1, invalid: 0 });
   });
 
   it("knows when stop losses are unknown (Deals) versus empty (Positions) (#11)", () => {

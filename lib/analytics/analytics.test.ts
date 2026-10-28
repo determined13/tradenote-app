@@ -56,6 +56,16 @@ describe("labelEmotions", () => {
     const labels = labelEmotions([trade("09:14", 5, -30, 0.05, "EURUSD"), trade("09:00", 10, -20, 0.02)]);
     expect(labels.map((t) => t.emotion)).toEqual(["TENANG", "REVENGE TRADING"]);
   });
+
+  it("compares a stacked entry with a position still open, not a more recent closed one", () => {
+    const positions = [
+      { ...trade("09:00", 60, 1), entry_price: 2000 },
+      { ...trade("09:10", 5, 1), entry_price: 2100 },
+      { ...trade("09:20", 10, -10), entry_price: 2050 },
+    ];
+    const current = labelEmotions(positions)[2];
+    expect(current.emotionMeta).toMatchObject({ stacked: true, previousEntryPrice: 2000 });
+  });
 });
 
 describe("emotion summary", () => {

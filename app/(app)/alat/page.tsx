@@ -1,4 +1,4 @@
-import { BookOpen, OctagonX, ShieldCheck, TriangleAlert } from "lucide-react";
+import { BookOpen, CircleHelp, OctagonX, ShieldCheck, TriangleAlert } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
@@ -9,6 +9,7 @@ import type { AccountCurrency } from "@/lib/types/trade";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { getSelectedAccount, getSettings } from "@/lib/data";
 import { dayKey, formatMoney, hourOfDay, pnlColor } from "@/lib/format";
+import { brokerDaySummary } from "@/lib/broker-time";
 import { Checklist } from "./checklist";
 import { LotCalculator } from "./lot-calculator";
 import { PlanCheck, type PlanContext } from "./plan-check";
@@ -37,15 +38,16 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
   const currency = account?.currency ?? "USD";
   const maxDailyLoss = account?.max_daily_loss ?? null;
   const startingBalance = account?.starting_balance ?? null;
-  const today = dayKey(new Date());
+  const nowMs = new Date().getTime();
+  const clock = brokerDaySummary(trades, account?.broker_utc_offset_minutes, nowMs);
+  const today = clock.day ?? dayKey(new Date(nowMs));
 
   const closed = trades.filter((t) => t.status === "closed");
   // P&L belongs to the day a trade closed; the trade limit counts entries made today.
-  const closedToday = closed.filter((t) => t.closed_at && dayKey(t.closed_at) === today);
-  const todayPnl = Math.round(closedToday.reduce((s, t) => s + (t.pnl ?? 0), 0) * 100) / 100;
-  const enteredToday = trades.filter((t) => dayKey(t.opened_at) === today).length;
+  const todayPnl = clock.todayPnl;
+  const enteredToday = clock.todayTrades;
   const labeled = labelEmotions(closed);
-  const revengeToday = labeled.filter((t) => t.emotion === "REVENGE TRADING" && dayKey(t.opened_at) === today).length;
+  const revengeToday = clock.known ? labeled.filter((t) => t.emotion === "REVENGE TRADING" && dayKey(t.opened_at) === today).length : 0;
   const overlot = overlotThreshold(closed);
   const lesson = lastDayLesson(labeled, overlot, dayKey);
   const rules = buildInsights(labeled, {
@@ -57,13 +59,8 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
   })
     .filter((i) => i.rule)
     .map(({ rule, title }) => ({ rule, title }));
-  const last = closed.reduce<(typeof closed)[number] | null>(
-    (latest, t) => (!latest || t.closed_at! > latest.closed_at! ? t : latest),
-    null,
-  );
-
-  const lossHit = maxDailyLoss != null && todayPnl <= -maxDailyLoss;
-  const countHit = settings.max_trades_per_day != null && enteredToday >= settings.max_trades_per_day;
+  const lossHit = maxDailyLoss != null && todayPnl != null && todayPnl <= -maxDailyLoss;
+  const countHit = settings.max_trades_per_day != null && enteredToday != null && enteredToday >= settings.max_trades_per_day;
   const stop = lossHit || countHit;
 
   const netPnl = closed.reduce((s, t) => s + (t.pnl ?? 0), 0);
@@ -76,7 +73,9 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
     maxTradesPerDay: settings.max_trades_per_day,
     todayPnl,
     todayTrades: enteredToday,
-    lastClosed: last ? { pnl: last.pnl ?? 0, closedAtMs: Date.parse(last.closed_at!), quantity: last.quantity } : null,
+    clockKnown: clock.known,
+    nowMs,
+    lastClosed: clock.lastClosed,
     overlotThreshold: overlot,
   };
 
@@ -89,11 +88,13 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
           <section className="card flex flex-col gap-4 p-5">
             <h2 className="font-semibold">Aturan risiko hari ini</h2>
             <div
-              className={`flex items-start gap-3 rounded-lg px-3 py-3 text-sm ${stop ? "bg-loss/10 text-loss" : revengeToday ? "bg-warn/10 text-warn" : "bg-profit/10 text-profit"}`}
+              className={`flex items-start gap-3 rounded-lg px-3 py-3 text-sm ${!clock.known ? "bg-accent/10 text-accent" : stop ? "bg-loss/10 text-loss" : revengeToday ? "bg-warn/10 text-warn" : "bg-profit/10 text-profit"}`}
             >
-              {stop ? <OctagonX className="size-5 shrink-0" /> : revengeToday ? <TriangleAlert className="size-5 shrink-0" /> : <ShieldCheck className="size-5 shrink-0" />}
+              {!clock.known ? <CircleHelp className="size-5 shrink-0" /> : stop ? <OctagonX className="size-5 shrink-0" /> : revengeToday ? <TriangleAlert className="size-5 shrink-0" /> : <ShieldCheck className="size-5 shrink-0" />}
               <p>
-                {stop
+                {!clock.known
+                  ? "Belum bisa menilai batas hari ini. Atur jam server broker di Pengaturan, atau isi kondisimu secara manual di Cek rencana trade."
+                  : stop
                   ? "STOP. Batas harian sudah tercapai. Tutup chart dan lanjut besok."
                   : revengeToday
                     ? `Hati-hati: ${revengeToday} trade hari ini terdeteksi revenge trading. Ambil jeda dulu.`
@@ -109,7 +110,7 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
               />
               <Rule
                 label="Entry hari ini"
-                value={String(enteredToday)}
+                value={enteredToday == null ? "–" : String(enteredToday)}
                 limit={settings.max_trades_per_day != null ? `maks ${settings.max_trades_per_day}` : null}
                 bad={countHit}
               />
@@ -128,7 +129,7 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
 
           <section className="card flex flex-col gap-3 p-5">
             <h2 className="font-semibold">Checklist sebelum entry</h2>
-            <Checklist items={settings.checklist} today={today} />
+            <Checklist key={`${settings.user_id}:${account?.id}:${today}`} items={settings.checklist} today={today} scope={`${settings.user_id}:${account?.id ?? "none"}`} />
           </section>
 
           <section className="card flex flex-col gap-3 p-5">
@@ -148,7 +149,7 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
               Sebelum entry: rencanamu dinilai dari risiko per trade, batas harian dan pola emosi.
             </p>
           </div>
-          <PlanCheck key={account?.id ?? "none"} context={planContext} />
+          <PlanCheck key={`${account?.id ?? "none"}:${account?.broker_utc_offset_minutes ?? "unknown"}:${clock.day ?? "unknown"}`} context={planContext} />
         </section>
 
         <section className="card flex flex-col gap-4 p-5">

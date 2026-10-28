@@ -8,9 +8,10 @@ import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAcc
 import { MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
 import { factsFromStatement, importQuality, type ImportQuality, type SourceFacts } from "@/lib/import/quality";
-import { hashImage, readCache, splitByImage, writeCache } from "@/lib/import/screenshot-cache";
+import { canCacheScreenshotRead, hashImage, mergeScreenshotReads, readCache, splitByImage, writeCache } from "@/lib/import/screenshot-cache";
+import { buildSaveBatches } from "@/lib/import/save-batches";
 import { parseStatement } from "@/lib/import/statement";
-import { extractedTradeSchema, toTradeRows, type ExtractedTrade, type ImportRow } from "@/lib/import/mt5";
+import { extractedTradeSchema, toTradeRows, withImportOccurrences, type ExtractedTrade, type ImportRow } from "@/lib/import/mt5";
 import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
 import { ImportQualityCard, type DuplicateState } from "./import-quality";
 
@@ -20,12 +21,10 @@ type Picked = { id: string; file: File; url: string };
 const dayFormat = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Jakarta" });
 const formatDay = (iso: string | undefined) => (iso ? dayFormat.format(new Date(iso)) : "–");
 
-/** Trades sent to the server per save request (keeps each request small). */
-const SAVE_BATCH = 1000;
 /** Rows shown in the preview table; the rest are saved too. */
 const PREVIEW_LIMIT = 300;
 
-export function ImportClient() {
+export function ImportClient({ userScope }: { userScope: string }) {
   const [mode, setMode] = useState<Mode>("screenshot");
   const [picked, setPicked] = useState<Picked[]>([]);
   const [report, setReport] = useState("");
@@ -49,6 +48,12 @@ export function ImportClient() {
   const [cooldown, setCooldown] = useState(0);
   // Screenshots of the last read that came from this browser's memory instead of the AI.
   const [fromMemory, setFromMemory] = useState(0);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const revision = useRef(0);
+  const saveLock = useRef(false);
+  const busy = reading || saving || loadingFile;
+
+  useEffect(() => () => { revision.current++; }, []);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -56,7 +61,8 @@ export function ImportClient() {
     return () => clearTimeout(id);
   }, [cooldown]);
 
-  const preview = useMemo(() => (trades ? toTradeRows(trades, mode) : null), [trades, mode]);
+  const identifiedTrades = useMemo(() => trades ? withImportOccurrences(trades) : null, [trades]);
+  const preview = useMemo(() => (identifiedTrades ? toTradeRows(identifiedTrades, mode) : null), [identifiedTrades, mode]);
   const selectedCount = preview ? preview.rows.filter((r) => !excluded.has(r.import_fingerprint!)).length : 0;
   const quality = useMemo(
     () => (preview?.rows.length && facts ? importQuality(preview, facts, preview.rows.length - selectedCount) : null),
@@ -112,15 +118,20 @@ export function ImportClient() {
   useEffect(() => () => urls.current.forEach((u) => URL.revokeObjectURL(u)), []);
 
   function reset() {
+    revision.current++;
     setTrades(null);
     setFacts(null);
     setExcluded(new Set());
     setMessage(null);
     setSaved(null);
     setFromMemory(0);
+    setDupCheck(null);
+    setProgress(null);
   }
 
   function addFiles(files: FileList | File[]) {
+    if (busy || saveLock.current) return;
+    reset();
     const images = Array.from(files).filter((f) => f.type.startsWith("image/"));
     const room = Math.max(MAX_IMAGES - picked.length, 0);
     setMessage(
@@ -128,11 +139,11 @@ export function ImportClient() {
     );
     const added = images.slice(0, room).map((file) => ({ id: crypto.randomUUID(), file, url: URL.createObjectURL(file) }));
     setPicked([...picked, ...added]);
-    setTrades(null);
-    setSaved(null);
   }
 
   function removeFile(id: string) {
+    if (busy || saveLock.current) return;
+    reset();
     setPicked((current) => {
       const gone = current.find((p) => p.id === id);
       if (gone) URL.revokeObjectURL(gone.url);
@@ -142,91 +153,124 @@ export function ImportClient() {
 
   /** `fresh`: ask the AI again even for screenshots read before. */
   function read(reportText = report, fresh = false) {
+    if (reading || saveLock.current) return;
     reset();
+    const current = revision.current;
+    const selected = picked;
+    const source = mode;
     startReading(async () => {
-      const result = mode === "screenshot" ? await readScreenshots(fresh) : await readReport(reportText);
-      if (!result) return;
-      if (!result.ok) {
-        setMessage({ tone: "error", text: result.error });
-        if (result.retryAfterSec) setCooldown(result.retryAfterSec);
-        return;
-      }
-      setTrades(result.trades);
-      setFacts(result.facts);
-      setAccounts(result.accounts);
-      setSuggestion(result.account);
-      if (result.account.kind === "existing") {
-        setAccountChoice(result.account.accountId);
-      } else {
-        const { name, number, broker, currency } = result.account;
-        setAccountChoice("new");
-        setDraft({ name, number, broker, currency });
-      }
-      // Skipped rows are listed in the quality summary; only the AI's own remark goes here.
-      if (result.trades.length === 0) {
-        const extra = [result.invalid ? `${result.invalid} baris tidak lengkap dilewati.` : "", result.note ?? ""].filter(Boolean);
-        setMessage({ tone: "error", text: ["Tidak ada trade tertutup yang terbaca.", ...extra].join(" ") });
-      } else if (result.note) {
-        setMessage({ tone: "info", text: result.note });
+      try {
+        const result = source === "screenshot" ? await readScreenshots(fresh, selected, current) : await readReport(reportText);
+        if (revision.current !== current) return;
+        if (!result.ok) {
+          setMessage({ tone: "error", text: result.error });
+          if (result.retryAfterSec) setCooldown(result.retryAfterSec);
+          return;
+        }
+        setTrades(result.trades);
+        setFacts(result.facts);
+        setAccounts(result.accounts);
+        setSuggestion(result.account);
+        if (result.account.kind === "existing") {
+          setAccountChoice(result.account.accountId);
+        } else {
+          const { name, number, broker, currency } = result.account;
+          setAccountChoice("new");
+          setDraft({ name, number, broker, currency });
+        }
+        // Skipped rows are listed in the quality summary; only the AI's own remark goes here.
+        if (result.trades.length === 0) {
+          const extra = [result.invalid ? `${result.invalid} baris tidak lengkap dilewati.` : "", result.note ?? ""].filter(Boolean);
+          setMessage({ tone: "error", text: ["Tidak ada trade tertutup yang terbaca.", ...extra].join(" ") });
+        } else if (result.note) {
+          setMessage({ tone: "info", text: result.note });
+        }
+      } catch {
+        if (revision.current === current) setMessage({ tone: "error", text: "Data belum bisa dibaca. Coba lagi, atau pilih file lain." });
       }
     });
   }
 
   function save() {
-    if (!trades || !preview) return;
+    if (!identifiedTrades || !preview || busy || saveLock.current) return;
     const keep = new Set(preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f)));
+    const prepared = buildSaveBatches(identifiedTrades, mode, keep);
+    if (!prepared.ok) {
+      setMessage({ tone: "error", text: prepared.error });
+      return;
+    }
+    saveLock.current = true;
+    const current = revision.current;
     const qualityAtSave = quality;
     startSaving(async () => {
       let account: { id: string } | { new: NewAccountDraft } = accountChoice === "new" ? { new: draft } : { id: accountChoice };
       let inserted = 0;
       let duplicates = 0;
+      let updated = 0;
       let accountId = "";
-      setProgress({ done: 0, total: keep.size });
-      for (let i = 0; i < trades.length; i += SAVE_BATCH) {
-        const chunk = trades.slice(i, i + SAVE_BATCH);
-        const include = toTradeRows(chunk, mode).rows.map((r) => r.import_fingerprint!).filter((f) => keep.has(f));
-        if (!include.length) continue;
-        const result = await simpanImpor({ source: mode, trades: chunk, include, account });
-        if (!result.ok) {
-          setProgress(null);
-          setMessage({
-            tone: "error",
-            text: inserted ? `${result.error} ${inserted} trade sudah tersimpan sebelum gagal; impor ulang aman (tidak dobel).` : result.error,
-          });
-          return;
+      try {
+        setProgress({ done: 0, total: keep.size });
+        for (const batch of prepared.batches) {
+          if (revision.current !== current) return;
+          const result = await simpanImpor({ source: mode, trades: batch.trades, include: batch.include, account });
+          if (revision.current !== current) return;
+          if (!result.ok) {
+            setProgress(null);
+            setMessage({
+              tone: "error",
+              text: inserted + updated ? `${result.error} ${inserted + updated} trade sudah tersimpan atau diperbarui sebelum gagal; impor ulang aman (tidak dobel).` : result.error,
+            });
+            return;
+          }
+          // The first batch creates the account if needed; the rest go to the same one.
+          accountId = result.accountId;
+          account = { id: accountId };
+          inserted += result.inserted;
+          duplicates += result.duplicates;
+          updated += result.updated;
+          setProgress({ done: Math.min(inserted + updated + duplicates, keep.size), total: keep.size });
         }
-        // The first batch creates the account if needed; the rest go to the same one.
-        accountId = result.accountId;
-        account = { id: accountId };
-        inserted += result.inserted;
-        duplicates += result.duplicates;
-        setProgress({ done: Math.min(inserted + duplicates, keep.size), total: keep.size });
+        setProgress(null);
+        setSaved({ ok: true, inserted, updated, duplicates, accountId, quality: qualityAtSave });
+        setTrades(null);
+        setFacts(null);
+        setDupCheck(null);
+        setFromMemory(0);
+        for (const image of picked) URL.revokeObjectURL(image.url);
+        setPicked([]);
+        setReport("");
+        setReportFile(null);
+        setMessage(null);
+      } catch {
+        if (revision.current === current) setMessage({ tone: "error", text: `${inserted + updated ? `${inserted + updated} trade sudah tersimpan atau diperbarui. ` : ""}Penyimpanan terputus. Coba simpan lagi; trade yang sudah ada tidak digandakan.` });
+      } finally {
+        saveLock.current = false;
+        if (revision.current === current) setProgress(null);
       }
-      setProgress(null);
-      setSaved({ ok: true, inserted, duplicates, accountId, quality: qualityAtSave });
-      setTrades(null);
-      setPicked([]);
-      setReport("");
-      setReportFile(null);
-      setMessage(null);
     });
   }
 
-  const canRead = mode === "screenshot" ? picked.length > 0 && cooldown === 0 : report.trim().length >= 20;
+  const canRead = mode === "screenshot" ? picked.length > 0 : report.trim().length >= 20;
 
   /**
    * Screenshots read before in this browser are taken from memory; only new
-   * ones go to the AI. Returns null after showing an error itself.
+   * ones go to the AI. Account and quality context travel with cached reads.
    */
-  async function readScreenshots(fresh: boolean): Promise<ReadResult | null> {
-    const hashes = await Promise.all(picked.map((p) => hashImage(p.file).catch(() => "")));
-    const cache = fresh ? {} : readCache();
-    const known = picked.map((_, i) => (hashes[i] ? cache[hashes[i]]?.trades ?? null : null));
-    const todo = picked.map((p, i) => ({ p, i, hash: hashes[i] })).filter((x) => !known[x.i]);
+  async function readScreenshots(fresh: boolean, selected: Picked[], current: number): Promise<ReadResult> {
+    const hashes = await Promise.all(selected.map((p) => hashImage(p.file).catch(() => "")));
+    const cache = fresh ? {} : readCache(userScope);
+    const cached = selected.map((_, i) => hashes[i] ? cache[hashes[i]] ?? null : null);
+    const known = cached.map((entry) => entry?.trades ?? null);
+    const todo = selected.map((p, i) => ({ p, i, hash: hashes[i] })).filter((x) => !known[x.i]);
 
     let server: Extract<ReadResult, { ok: true }> | null = null;
     let unplaced: ExtractedTrade[] = [];
     if (todo.length) {
+      if (cooldown > 0) return {
+        ok: false,
+        error: `${todo.length} screenshot belum tersimpan di browser ini. Tunggu kuota AI pulih, atau impor laporan MT5 tanpa AI.`,
+        retryAfterSec: cooldown,
+      };
       const form = new FormData();
       let total = 0;
       for (const { p } of todo) {
@@ -235,8 +279,7 @@ export function ImportClient() {
         form.append("images", image, p.file.name);
       }
       if (total > MAX_UPLOAD_BYTES) {
-        setMessage({ tone: "error", text: "Total ukuran screenshot terlalu besar. Kurangi jumlahnya, lalu impor sisanya di batch berikutnya." });
-        return null;
+        return { ok: false, error: "Total ukuran screenshot terlalu besar. Kurangi jumlahnya, lalu impor sisanya di batch berikutnya." };
       }
       const result = await bacaScreenshot(form);
       if (!result.ok) return result;
@@ -245,7 +288,9 @@ export function ImportClient() {
       const split = splitByImage(result.trades, todo.length);
       if (split) {
         todo.forEach((x, k) => (known[x.i] = split[k]));
-        writeCache(Object.fromEntries(todo.flatMap((x, k) => (x.hash && split[k].length ? [[x.hash, split[k]]] : []))));
+        if (canCacheScreenshotRead(result)) {
+          writeCache(userScope, Object.fromEntries(todo.flatMap((x, k) => x.hash && split[k].length ? [[x.hash, { ...result, trades: split[k] }]] : [])));
+        }
       } else {
         unplaced = result.trades.map((t) => ({ ...t, image: t.image && t.image <= todo.length ? todo[t.image - 1].i + 1 : null }));
       }
@@ -253,17 +298,20 @@ export function ImportClient() {
 
     // Number screenshots by their place in the picked list, so twins in one image stay apart.
     const trades = [...known.flatMap((list, i) => (list ?? []).map((t) => ({ ...t, image: i + 1 }))), ...unplaced];
-    const remembered = picked.length - todo.length;
-    setFromMemory(remembered);
-    const suggested = server ?? (await sarankanAkun({ detected: { number: null, currency: null, broker: null }, symbols: [...new Set(trades.map((t) => t.symbol))] }));
+    const metadata = mergeScreenshotReads([...cached.filter((entry): entry is NonNullable<typeof entry> => entry !== null), ...(server ? [server] : [])]);
+    if (!metadata) return { ok: false, error: "Screenshot menunjukkan akun, broker, atau mata uang yang berbeda. Impor tiap akun secara terpisah." };
+    const remembered = selected.length - todo.length;
+    if (revision.current === current) setFromMemory(remembered);
+    const suggested = await sarankanAkun({ detected: metadata.detected, symbols: [...new Set(trades.map((t) => t.symbol))] });
     return {
       ok: true,
       trades,
-      invalid: server?.invalid ?? 0,
-      note: server?.note ?? null,
+      invalid: metadata.invalid,
+      note: metadata.note,
+      detected: metadata.detected,
       account: suggested.account,
       accounts: suggested.accounts,
-      facts: server?.facts ?? { kind: "screenshot", invalid: 0, unmatched: 0, unsupported: 0, reportedNet: null },
+      facts: metadata.facts,
     };
   }
 
@@ -278,12 +326,13 @@ export function ImportClient() {
         const parsed = extractedTradeSchema.safeParse(t);
         return parsed.success ? [parsed.data] : [];
       });
+      const detected = { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker };
       const { account, accounts } = await sarankanAkun({
-        detected: { number: statement.accountNumber, currency: toAccountCurrency(statement.currency), broker: statement.broker },
+        detected,
         symbols: [...new Set(valid.map((t) => t.symbol))],
       });
       const invalid = statement.trades.length - valid.length;
-      return { ok: true, trades: valid, invalid, note: null, account, accounts, facts: factsFromStatement(statement, invalid) };
+      return { ok: true, trades: valid, invalid, note: null, detected, account, accounts, facts: factsFromStatement(statement, invalid) };
     }
     if (text.length > MAX_REPORT_CHARS) {
       return { ok: false, error: "Format laporan tidak dikenali. Pakai laporan History dari MT5 (Positions atau Deals)." };
@@ -303,7 +352,9 @@ export function ImportClient() {
           <button
             key={value}
             type="button"
+            disabled={busy}
             onClick={() => {
+              if (busy || saveLock.current) return;
               setMode(value);
               reset();
             }}
@@ -315,12 +366,15 @@ export function ImportClient() {
       </div>
 
       {mode === "screenshot" ? (
-        <Dropzone picked={picked} onAdd={addFiles} onRemove={removeFile} disabled={reading} />
+        <Dropzone picked={picked} onAdd={addFiles} onRemove={removeFile} disabled={busy} />
       ) : (
         <div className="flex flex-col gap-3">
           <ReportFileButton
-            disabled={reading}
+            disabled={busy}
+            onStart={reset}
+            onLoadingChange={setLoadingFile}
             onText={(text, name) => {
+              if (saveLock.current) return;
               setReport(text);
               setReportFile(name);
               read(text);
@@ -329,8 +383,11 @@ export function ImportClient() {
           />
           {reportFile && <p className="text-xs text-muted">Dari file: {reportFile}</p>}
           <textarea
+            disabled={busy}
             value={report}
             onChange={(e) => {
+              if (busy || saveLock.current) return;
+              reset();
               setReport(e.target.value);
               setReportFile(null);
             }}
@@ -342,14 +399,12 @@ export function ImportClient() {
       )}
 
       <div className="flex flex-wrap items-center gap-3">
-        <button type="button" onClick={() => read()} disabled={!canRead || reading || saving} className="btn-primary">
+        <button type="button" onClick={() => read()} disabled={!canRead || busy} className="btn-primary">
           {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
           {reading
             ? "AI sedang membaca…"
             : mode === "screenshot" && cooldown > 0
-              ? cooldown > 300
-                ? "Kuota AI habis"
-                : `Coba lagi dalam ${cooldown} dtk`
+              ? "Cek screenshot tersimpan"
               : "Baca dengan AI"}
         </button>
         {mode === "screenshot" && picked.length > 0 && !reading && (
@@ -372,7 +427,7 @@ export function ImportClient() {
         <p role="status" className="flex flex-wrap items-center gap-x-2 text-sm text-muted">
           {fromMemory === picked.length ? "Semua" : fromMemory} screenshot sudah pernah dibaca di browser ini, jadi diambil dari memori tanpa memakai kuota AI.
           {cooldown === 0 && (
-            <button type="button" onClick={() => read(report, true)} className="text-accent hover:underline">
+            <button type="button" disabled={busy} onClick={() => read(report, true)} className="text-accent hover:underline">
               Baca ulang dengan AI
             </button>
           )}
@@ -383,6 +438,7 @@ export function ImportClient() {
         <div role="status" className="card flex flex-wrap items-center justify-between gap-3 border-profit/30 p-4">
           <p className="text-sm">
             <span className="font-semibold text-profit">{saved.inserted} trade tersimpan.</span>
+            {saved.updated > 0 && <span className="text-profit"> {saved.updated} trade diperbarui dari laporan yang lebih lengkap.</span>}
             {saved.duplicates > 0 && <span className="text-muted"> {saved.duplicates} sudah ada sebelumnya, dilewati.</span>}
             {saved.quality && <span className="text-muted"> {savedQualityText(saved.quality)}</span>}
           </p>
@@ -403,12 +459,13 @@ export function ImportClient() {
                 Hapus centang untuk trade yang salah baca.
               </p>
             </div>
-            <button type="button" onClick={save} disabled={saving || selectedCount === 0} className="btn-primary">
+            <button type="button" onClick={save} disabled={busy || selectedCount === 0} className="btn-primary">
               {saving && <Loader2 className="size-4 animate-spin" />}
               {progress ? `Menyimpan ${progress.done} / ${progress.total}…` : `Simpan ${selectedCount} trade`}
             </button>
           </header>
           <AccountPicker
+            disabled={busy}
             accounts={accounts}
             suggestion={suggestion}
             choice={accountChoice}
@@ -439,6 +496,7 @@ export function ImportClient() {
                       <td className="px-4 py-2">
                         <input
                           type="checkbox"
+                          disabled={busy}
                           checked={on}
                           aria-label={`Simpan ${row.symbol} ${formatDateTime(row.closed_at)}`}
                           onChange={() =>
@@ -486,7 +544,7 @@ function savedQualityText(q: ImportQuality) {
   const skipped = q.skipped.reduce((s, l) => s + l.count, 0);
   return [
     skipped ? `${skipped} dilewati saat dibaca.` : "",
-    q.total ? (q.total.matches ? "Total cocok dengan laporan." : `Total beda ${formatSigned(q.total.diff)} dari laporan.`) : "",
+    q.total ? (q.total.matches === true ? "Total cocok dengan laporan." : q.total.matches === false ? `Total beda ${formatSigned(q.total.diff)} dari laporan.` : "Total laporan belum bisa dibandingkan karena dasar perhitungannya tidak diketahui.") : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -495,21 +553,33 @@ function savedQualityText(q: ImportQuality) {
 /** Reads XLSX, HTML, CSV or TXT reports from MT5 PC in the browser and returns table text. */
 function ReportFileButton({
   disabled,
+  onStart,
+  onLoadingChange,
   onText,
   onError,
 }: {
   disabled: boolean;
+  onStart: () => void;
+  onLoadingChange: (loading: boolean) => void;
   onText: (text: string, fileName: string) => void;
   onError: (message: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(false);
+  const fileRequest = useRef(0);
+  const fileLoading = useRef(false);
+  useEffect(() => () => { fileRequest.current++; }, []);
 
   async function load(file: File) {
+    if (disabled || fileLoading.current) return;
+    const current = ++fileRequest.current;
+    onStart();
     const kind = reportFileKind(file.name);
     if (!kind) return onError("Format file belum didukung. Pakai XLSX, HTML, CSV atau TXT dari MT5.");
     if (file.size > 15 * 1024 * 1024) return onError("File terlalu besar (maks 15 MB). Export periode yang lebih pendek.");
+    fileLoading.current = true;
     setLoading(true);
+    onLoadingChange(true);
     try {
       let text: string;
       if (kind === "xlsx") {
@@ -521,13 +591,18 @@ function ReportFileButton({
         const raw = decodeText(new Uint8Array(await file.arrayBuffer()));
         text = kind === "html" ? rowsToText(htmlToRows(raw)) : kind === "csv" ? rowsToText(csvToRows(raw)) : raw;
       }
+      if (fileRequest.current !== current) return;
       if (text.trim().length < 20) return onError("File kosong atau tidak berisi tabel trade.");
       onText(text, file.name);
     } catch (error) {
       console.error(error);
-      onError("File tidak bisa dibaca. Pastikan ini laporan yang di-export dari MT5.");
+      if (fileRequest.current === current) onError("File tidak bisa dibaca. Pastikan ini laporan yang di-export dari MT5.");
     } finally {
-      setLoading(false);
+      fileLoading.current = false;
+      if (fileRequest.current === current) {
+        setLoading(false);
+        onLoadingChange(false);
+      }
     }
   }
 
@@ -549,6 +624,7 @@ function ReportFileButton({
         ref={input}
         type="file"
         accept=".xlsx,.html,.htm,.csv,.txt,.tsv"
+        disabled={disabled || loading}
         hidden
         onChange={(e) => {
           const file = e.target.files?.[0];
@@ -579,6 +655,7 @@ const CURRENCY_OPTIONS = [
 
 /** Where the import is saved: an existing account, or a new one. */
 function AccountPicker({
+  disabled,
   accounts,
   suggestion,
   choice,
@@ -586,6 +663,7 @@ function AccountPicker({
   draft,
   onDraft,
 }: {
+  disabled: boolean;
   accounts: AccountRef[];
   suggestion: AccountSuggestion | null;
   choice: string;
@@ -599,7 +677,7 @@ function AccountPicker({
       <div className="flex flex-wrap items-end gap-3">
         <label className="flex min-w-56 flex-1 flex-col gap-1">
           <span className="text-xs text-muted">Simpan ke akun</span>
-          <select value={choice} onChange={(e) => onChoice(e.target.value)} className="input">
+          <select disabled={disabled} value={choice} onChange={(e) => onChoice(e.target.value)} className="input">
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>
                 {a.name} · {a.currency}
@@ -613,11 +691,12 @@ function AccountPicker({
           <>
             <label className="flex min-w-48 flex-1 flex-col gap-1">
               <span className="text-xs text-muted">Nama akun</span>
-              <input value={draft.name} maxLength={60} onChange={(e) => onDraft({ ...draft, name: e.target.value })} className="input" />
+              <input disabled={disabled} value={draft.name} maxLength={60} onChange={(e) => onDraft({ ...draft, name: e.target.value })} className="input" />
             </label>
             <label className="flex w-40 flex-col gap-1">
               <span className="text-xs text-muted">Mata uang</span>
               <select
+                disabled={disabled}
                 value={draft.currency}
                 onChange={(e) => onDraft({ ...draft, currency: e.target.value as NewAccountDraft["currency"] })}
                 className="input"
@@ -659,12 +738,13 @@ function Dropzone({
   // Paste screenshots straight from the clipboard.
   useEffect(() => {
     function onPaste(e: ClipboardEvent) {
+      if (disabled) return;
       const files = Array.from(e.clipboardData?.files ?? []);
       if (files.length) onAdd(files);
     }
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [onAdd]);
+  }, [onAdd, disabled]);
 
   return (
     <div className="flex flex-col gap-3">
@@ -680,7 +760,7 @@ function Dropzone({
         onDrop={(e) => {
           e.preventDefault();
           setOver(false);
-          onAdd(e.dataTransfer.files);
+          if (!disabled) onAdd(e.dataTransfer.files);
         }}
         className={`flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-6 py-10 text-center transition ${over ? "border-profit bg-profit/5" : "border-border hover:border-muted"}`}
       >
@@ -693,6 +773,7 @@ function Dropzone({
         type="file"
         accept="image/*"
         multiple
+        disabled={disabled}
         hidden
         onChange={(e) => {
           if (e.target.files) onAdd(e.target.files);
@@ -708,6 +789,7 @@ function Dropzone({
               <img src={p.url} alt={p.file.name} className="h-32 w-20 rounded-lg border border-border object-cover object-top" />
               <button
                 type="button"
+                disabled={disabled}
                 onClick={() => onRemove(p.id)}
                 aria-label={`Hapus ${p.file.name}`}
                 className="absolute -right-2 -top-2 rounded-full border border-border bg-surface p-1 text-muted hover:text-loss"
@@ -719,6 +801,7 @@ function Dropzone({
           <li>
             <button
               type="button"
+              disabled={disabled}
               onClick={() => picked.forEach((p) => onRemove(p.id))}
               className="flex h-32 w-20 flex-col items-center justify-center gap-1 rounded-lg border border-border text-xs text-muted hover:text-loss"
             >

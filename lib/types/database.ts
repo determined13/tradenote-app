@@ -51,6 +51,8 @@ export type Database = {
           ticket: string | null;
           swap: number;
           import_fingerprint: string | null;
+          /** Import reconciliation evidence; absent on records from older releases. */
+          import_metadata?: Json | null;
           account_id: string;
           created_at: string;
           updated_at: string;
@@ -82,6 +84,7 @@ export type Database = {
           ticket?: string | null;
           swap?: number;
           import_fingerprint?: string | null;
+          import_metadata?: Json | null;
           /** The trading account this trade belongs to. */
           account_id: string;
           created_at?: string;
@@ -113,6 +116,7 @@ export type Database = {
           ticket?: string | null;
           swap?: number;
           import_fingerprint?: string | null;
+          import_metadata?: Json | null;
           account_id?: string;
           created_at?: string;
           updated_at?: string;
@@ -214,6 +218,8 @@ export type Database = {
           starting_balance: number | null;
           max_daily_loss: number | null;
           created_at: string;
+          broker_utc_offset_minutes?: number | null;
+          trade_revision?: number;
         };
         Insert: {
           id?: string;
@@ -225,6 +231,7 @@ export type Database = {
           starting_balance?: number | null;
           max_daily_loss?: number | null;
           created_at?: string;
+          broker_utc_offset_minutes?: number | null;
         };
         Update: {
           id?: string;
@@ -236,6 +243,7 @@ export type Database = {
           starting_balance?: number | null;
           max_daily_loss?: number | null;
           created_at?: string;
+          broker_utc_offset_minutes?: number | null;
         };
         Relationships: [];
       };
@@ -277,6 +285,10 @@ export type Database = {
     Functions: {
       has_active_license: { Args: never; Returns: boolean };
       owns_trading_account: { Args: { account: string }; Returns: boolean };
+      apply_trade_import: {
+        Args: { account: string; expected_revision: number; changes: Json; removals: Json };
+        Returns: Json;
+      };
     };
     Enums: { [_ in never]: never };
     CompositeTypes: { [_ in never]: never };

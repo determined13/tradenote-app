@@ -3,15 +3,16 @@
 import { BarChart3, Calculator, ListOrdered, Settings, Upload } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { Suspense } from "react";
+import { Suspense, useEffect, useState } from "react";
+import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
-// `perAccount` pages read ?akun=, so the selected account stays selected when switching pages.
+// Keep account context even while visiting import/settings, which do not display account tabs.
 const LINKS = [
-  { href: "/", label: "Dashboard", icon: BarChart3, perAccount: true },
-  { href: "/impor", label: "Impor", icon: Upload, perAccount: false },
-  { href: "/trades", label: "Trades", icon: ListOrdered, perAccount: true },
-  { href: "/alat", label: "Checklist & Lot", icon: Calculator, perAccount: true },
-  { href: "/pengaturan", label: "Pengaturan", icon: Settings, perAccount: false },
+  { href: "/", label: "Dashboard", icon: BarChart3 },
+  { href: "/impor", label: "Impor", icon: Upload },
+  { href: "/trades", label: "Trades", icon: ListOrdered },
+  { href: "/alat", label: "Checklist & Lot", icon: Calculator },
+  { href: "/pengaturan", label: "Pengaturan", icon: Settings },
 ] as const;
 
 export function NavLinks() {
@@ -23,16 +24,43 @@ export function NavLinks() {
 }
 
 function LinksForAccount() {
-  return <Links account={useSearchParams().get("akun")} />;
+  const raw = useSearchParams().get("akun");
+  const account = raw && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(raw) ? raw : null;
+  const [remembered, setRemembered] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    const supabase = getSupabaseBrowserClient();
+    const restore = (userId: string | null) => {
+      if (!live) return;
+      if (!userId) return setRemembered(null);
+      try {
+        const key = `tradenote:selected-account:v1:${userId}`;
+        if (account) sessionStorage.setItem(key, account);
+        const saved = account ?? sessionStorage.getItem(key);
+        setRemembered(saved && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(saved) ? saved : null);
+      } catch {
+        setRemembered(account);
+      }
+    };
+    void supabase.auth.getClaims().then(({ data }) => restore(data?.claims?.sub ?? null)).catch(() => restore(null));
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => restore(session?.user.id ?? null));
+    return () => {
+      live = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [account]);
+
+  return <Links account={account ?? remembered} />;
 }
 
 function Links({ account }: { account: string | null }) {
   const pathname = usePathname();
   return (
     <nav className="-mx-4 flex gap-1 overflow-x-auto px-4 text-sm sm:mx-0 sm:px-0">
-      {LINKS.map(({ href, label, icon: Icon, perAccount }) => {
+      {LINKS.map(({ href, label, icon: Icon }) => {
         const active = href === "/" ? pathname === "/" : pathname.startsWith(href);
-        const target = perAccount && account ? `${href}?akun=${encodeURIComponent(account)}` : href;
+        const target = account ? `${href}?akun=${encodeURIComponent(account)}` : href;
         return (
           <Link
             key={href}

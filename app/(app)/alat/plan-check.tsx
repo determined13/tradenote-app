@@ -13,8 +13,10 @@ export type PlanContext = {
   riskPct: number;
   maxDailyLoss: number | null;
   maxTradesPerDay: number | null;
-  todayPnl: number;
-  todayTrades: number;
+  todayPnl: number | null;
+  todayTrades: number | null;
+  clockKnown: boolean;
+  nowMs: number;
   lastClosed: { pnl: number; closedAtMs: number; quantity: number } | null;
   overlotThreshold: number | null;
 };
@@ -42,6 +44,10 @@ export function PlanCheck({ context }: { context: PlanContext }) {
   // Only time differences matter, so "now" is a fixed reference point.
   const now = 0;
   const minutes = parseAmount(form.minutesSince);
+  const lastLot = parseAmount(form.lastLot);
+  const lossDetailsKnown = Number.isFinite(minutes) && minutes >= 0 && Number.isFinite(lastLot) && lastLot > 0;
+  const recentLossKnown = form.lastOutcome === "other" || (form.lastOutcome === "loss" && lossDetailsKnown);
+  const todayPnl = parseAmount(form.todayPnl, { thousandsDot: rupiah });
 
   const result = ready
     ? checkPlan(
@@ -57,11 +63,12 @@ export function PlanCheck({ context }: { context: PlanContext }) {
           accountPerUsd: rupiah ? parseAmount(form.usdIdr, { thousandsDot: true }) : undefined,
           maxDailyLoss: context.maxDailyLoss,
           maxTradesPerDay: context.maxTradesPerDay,
-          todayPnl: parseAmount(form.todayPnl, { thousandsDot: rupiah }) || 0,
-          todayTrades: Number(form.todayTrades) || 0,
+          todayPnl: Number.isFinite(todayPnl) ? todayPnl : null,
+          todayTrades: form.todayTrades.trim() ? Number(form.todayTrades) : null,
+          recentLossKnown,
           lastClosed:
-            form.lastWasLoss && minutes >= 0
-              ? { pnl: -1, closedAtMs: now - minutes * 60_000, quantity: parseAmount(form.lastLot) || lot }
+            form.lastOutcome === "loss" && lossDetailsKnown
+              ? { pnl: -1, closedAtMs: now - minutes * 60_000, quantity: lastLot }
               : null,
           lastSameSideEntryMs: form.stackedRecently ? now : null,
           overlotThreshold: context.overlotThreshold,
@@ -120,16 +127,20 @@ export function PlanCheck({ context }: { context: PlanContext }) {
 
       <details className="rounded-lg border border-border px-3 py-2 text-sm" open>
         <summary className="cursor-pointer text-muted">Kondisimu sekarang (diisi dari data impor, koreksi kalau perlu)</summary>
+        {!context.clockKnown && <p className="mt-2 text-xs text-warn">Jam server broker belum diatur. Angka hari ini dan jeda sejak rugi belum bisa diisi otomatis; isi manual di bawah atau atur jam broker di Pengaturan.</p>}
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={form.lastWasLoss} onChange={(e) => set({ lastWasLoss: e.target.checked })} className="size-4" />
-            Trade terakhirku rugi
-          </label>
+          <Field label="Hasil trade terakhir saat ini">
+            <select value={form.lastOutcome} onChange={(e) => set({ lastOutcome: e.target.value as typeof form.lastOutcome })} className="input">
+              <option value="unknown">Belum dikonfirmasi</option>
+              <option value="loss">Trade terakhir rugi</option>
+              <option value="other">Tidak rugi / belum ada trade</option>
+            </select>
+          </Field>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={form.stackedRecently} onChange={(e) => set({ stackedRecently: e.target.checked })} className="size-4" />
             Ada entry searah di simbol ini ≤5 menit lalu
           </label>
-          {form.lastWasLoss && (
+          {form.lastOutcome === "loss" && (
             <>
               <Field label="Menit sejak trade rugi itu ditutup">
                 <Input value={form.minutesSince} onChange={(v) => set({ minutesSince: v })} placeholder="10" />
@@ -178,8 +189,8 @@ export function PlanCheck({ context }: { context: PlanContext }) {
 
 /** Form values, prefilled from the imported trades. */
 function initialForm(context: PlanContext) {
-  // Minutes since the last close, when the imported data makes it plausible (within a day).
-  const minutesSinceLast = context.lastClosed ? Math.round((Date.now() - context.lastClosed.closedAtMs) / 60_000) : null;
+  // The server supplies a real instant using the configured broker offset.
+  const minutesSinceLast = context.clockKnown && context.lastClosed ? Math.round((context.nowMs - context.lastClosed.closedAtMs) / 60_000) : null;
   return {
     symbol: "XAUUSD",
     direction: "long" as "long" | "short",
@@ -188,12 +199,12 @@ function initialForm(context: PlanContext) {
     lot: "",
     usdToQuote: "",
     usdIdr: "",
-    lastWasLoss: context.lastClosed ? context.lastClosed.pnl < 0 : false,
-    minutesSince: minutesSinceLast != null && minutesSinceLast >= 0 && minutesSinceLast < 24 * 60 ? String(minutesSinceLast) : "",
+    lastOutcome: (context.clockKnown ? (context.lastClosed && context.lastClosed.pnl < 0 ? "loss" : "other") : "unknown") as "loss" | "other" | "unknown",
+    minutesSince: minutesSinceLast != null && minutesSinceLast >= 0 ? String(minutesSinceLast) : "",
     lastLot: context.lastClosed ? String(context.lastClosed.quantity) : "",
     stackedRecently: false,
-    todayPnl: String(context.todayPnl),
-    todayTrades: String(context.todayTrades),
+    todayPnl: context.todayPnl == null ? "" : String(context.todayPnl),
+    todayTrades: context.todayTrades == null ? "" : String(context.todayTrades),
   };
 }
 
