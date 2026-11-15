@@ -5,8 +5,8 @@ import { ImportClient } from "./import-client";
 
 export const metadata: Metadata = { title: "Impor trade · TradeNote" };
 
-// Reading screenshots can take a while when Gemini is busy and falls back to
-// another model, so allow the import Server Actions up to 2 minutes.
+// Reading screenshots with the AI can take a while, so allow the import
+// Server Actions up to 2 minutes.
 export const maxDuration = 120;
 
 export default function ImporPage() {
@@ -15,7 +15,7 @@ export default function ImporPage() {
       <header>
         <h1 className="text-2xl font-semibold">Impor trade</h1>
         <p className="mt-1 max-w-2xl text-sm text-muted">
-          Upload screenshot tab History di MT5 HP, atau paste laporan harian dari broker. AI membaca semua trade,
+          Upload screenshot tab History di MT5 HP, atau paste laporan harian dari broker. Semua trade dibaca otomatis,
           kamu cek sebentar, lalu simpan. Tidak perlu ketik satu per satu.
         </p>
       </header>

@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireUser } from "@/lib/auth";
-import { GeminiQuotaError } from "@/lib/gemini";
+import { AiUnavailableError } from "@/lib/groq";
 import { extractFromReport, extractFromScreenshots, type ExtractResult } from "@/lib/import/extract";
 import { getAccounts, getLastUsedAccountId, getSymbolsByAccount } from "@/lib/data";
 import { dayKey, formatTime } from "@/lib/format";
@@ -15,7 +15,7 @@ import {
   type AccountSuggestion,
   type DetectedAccount,
 } from "@/lib/import/accounts";
-import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
+import { MAX_AI_IMAGES, MAX_IMAGE_BYTES, MAX_REPORT_CHARS, MAX_STATEMENT_CHARS } from "@/lib/import/limits";
 import { extractedTradeSchema, toTradeRows } from "@/lib/import/mt5";
 import { factsFromStatement, type SourceFacts } from "@/lib/import/quality";
 import { parseStatement } from "@/lib/import/statement";
@@ -25,10 +25,13 @@ import type { Trade } from "@/lib/types/trade";
 
 export type ReadResult =
   | ({ ok: true; account: AccountSuggestion; accounts: AccountRef[]; facts: SourceFacts } & ExtractResult)
-  /** `retryAfterSec`: how long the read button waits, so retries do not burn AI quota. */
-  | { ok: false; error: string; retryAfterSec?: number };
+  /**
+   * `useOcr`: the AI could not read the screenshots, so the browser reads them
+   * with its local OCR instead. `retryAfterSec`: how long to leave the AI alone.
+   */
+  | { ok: false; error: string; retryAfterSec?: number; useOcr?: boolean };
 
-const PATIENCE = "Tiap percobaan memakai kuota AI, jadi tunggu dulu sebelum mencoba lagi.";
+const NO_AI_PATH = "Laporan dari email broker atau file MT5 PC tetap bisa diimpor tanpa AI.";
 
 /** "jam 14:00 WIB" today, or "besok jam 14:00 WIB". */
 function whenLabel(sec: number) {
@@ -37,38 +40,27 @@ function whenLabel(sec: number) {
   return `${tomorrow ? "besok " : ""}jam ${formatTime(at.toISOString())} WIB`;
 }
 
+/** Every AI failure lets screenshots fall back to local OCR; the message is for pasted reports. */
 function aiError(error: unknown): Extract<ReadResult, { ok: false }> {
-  if (error instanceof GeminiQuotaError) {
-    if (error.daily) {
-      // The free tier resets at midnight Pacific time (14:00 or 15:00 WIB).
+  if (error instanceof AiUnavailableError) {
+    if (error.reason === "not_configured") {
+      return { ok: false, useOcr: true, error: `Pembaca AI belum aktif di server (GROQ_API_KEY). ${NO_AI_PATH}` };
+    }
+    if (error.reason === "rate_limited" && error.daily) {
       const wait = error.retryAfterSec ?? 6 * 3600;
       return {
         ok: false,
-        error: `Kuota AI gratis hari ini sudah habis untuk semua model. Pulih sekitar ${whenLabel(wait)}. Sementara itu, laporan dari email broker atau file MT5 PC tetap bisa diimpor tanpa AI.`,
+        useOcr: true,
+        error: `Jatah AI gratis hari ini sudah habis. Pulih sekitar ${whenLabel(wait)}. ${NO_AI_PATH}`,
         retryAfterSec: wait,
       };
     }
-    const wait = Math.min(Math.max(error.retryAfterSec ?? 60, 10), 120);
-    return {
-      ok: false,
-      error: `Terlalu banyak percobaan dalam semenit, jadi AI menolak sementara. Coba lagi dalam ${wait} detik.`,
-      retryAfterSec: wait,
-    };
+    if (error.reason === "rate_limited") {
+      const wait = Math.min(Math.max(error.retryAfterSec ?? 60, 10), 300);
+      return { ok: false, useOcr: true, error: `AI sedang dibatasi sementara. Coba lagi dalam ${wait} detik.`, retryAfterSec: wait };
+    }
   }
-  const message = String((error as Error)?.message ?? "");
-  if ((error as { status?: number } | null)?.status === 402 || /prepayment credits are depleted/i.test(message)) {
-    return {
-      ok: false,
-      error: "Kredit layanan pembacaan AI habis. Hubungi admin untuk memulihkannya. Sementara itu, impor file laporan MT5 tanpa AI.",
-    };
-  }
-  if (/GEMINI_API_KEY|API key not valid|API_KEY_INVALID/i.test(message)) {
-    return { ok: false, error: "Layanan AI belum dikonfigurasi di server (GEMINI_API_KEY). Hubungi admin." };
-  }
-  if (/high demand|overloaded|503|abort|timeout/i.test(message)) {
-    return { ok: false, error: `Server AI sedang sibuk atau lambat. ${PATIENCE}`, retryAfterSec: 20 };
-  }
-  return { ok: false, error: `Layanan pembacaan AI gagal memproses data. Coba lagi nanti, atau impor file laporan MT5 tanpa AI. ${PATIENCE}`, retryAfterSec: 10 };
+  return { ok: false, useOcr: true, error: `Layanan pembacaan AI gagal memproses data. ${NO_AI_PATH}`, retryAfterSec: 20 };
 }
 
 /** The account an import most likely belongs to, plus all accounts for the picker. */
@@ -87,6 +79,16 @@ async function suggestFor(detected: DetectedAccount, symbols: string[]) {
 async function withAccount(result: ExtractResult, facts: SourceFacts): Promise<ReadResult> {
   const { account, accounts } = await suggestFor(result.detected, result.trades.map((t) => t.symbol));
   return { ok: true, ...result, account, accounts, facts };
+}
+
+/** A database problem after a good read is not an AI failure: no OCR fallback, no AI wait. */
+async function withAccountOrError(result: ExtractResult, facts: SourceFacts): Promise<ReadResult> {
+  try {
+    return await withAccount(result, facts);
+  } catch (error) {
+    console.error("Account suggestion failed", error);
+    return { ok: false, error: "Akun trading belum bisa dimuat. Coba lagi sebentar lagi." };
+  }
 }
 
 /** Facts for a read where only the AI saw the source. */
@@ -122,12 +124,13 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
 
   const files = formData.getAll("images").filter((f): f is File => f instanceof File && f.size > 0);
   if (files.length === 0) return { ok: false, error: "Pilih minimal satu screenshot." };
-  if (files.length > MAX_IMAGES) return { ok: false, error: `Maksimal ${MAX_IMAGES} screenshot sekali proses.` };
+  if (files.length > MAX_AI_IMAGES) return { ok: false, error: `Maksimal ${MAX_AI_IMAGES} screenshot per permintaan AI.` };
   for (const file of files) {
     if (!file.type.startsWith("image/")) return { ok: false, error: `${file.name} bukan gambar.` };
     if (file.size > MAX_IMAGE_BYTES) return { ok: false, error: `${file.name} terlalu besar (maks 4 MB).` };
   }
 
+  let result: ExtractResult;
   try {
     const images = await Promise.all(
       files.map(async (file) => ({
@@ -135,12 +138,12 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
         base64: Buffer.from(await file.arrayBuffer()).toString("base64"),
       })),
     );
-    const result = await extractFromScreenshots(images);
-    return await withAccount(result, aiFacts("screenshot", result.invalid));
+    result = await extractFromScreenshots(images);
   } catch (error) {
     console.error("Screenshot extraction failed", error);
     return aiError(error);
   }
+  return withAccountOrError(result, aiFacts("screenshot", result.invalid));
 }
 
 export async function bacaLaporan(text: string): Promise<ReadResult> {
@@ -172,13 +175,14 @@ export async function bacaLaporan(text: string): Promise<ReadResult> {
   if (report.length > MAX_REPORT_CHARS) {
     return { ok: false, error: "Format laporan tidak dikenali dan terlalu panjang untuk AI. Pecah jadi beberapa bagian." };
   }
+  let result: ExtractResult;
   try {
-    const result = await extractFromReport(report);
-    return await withAccount(result, aiFacts("ai_report", result.invalid));
+    result = await extractFromReport(report);
   } catch (error) {
     console.error("Report extraction failed", error);
     return aiError(error);
   }
+  return withAccountOrError(result, aiFacts("ai_report", result.invalid));
 }
 
 const duplicateInput = z.object({

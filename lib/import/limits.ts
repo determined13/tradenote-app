@@ -1,5 +1,7 @@
 // Upload limits, shared by the import page and its Server Actions.
 export const MAX_IMAGES = 10;
+/** Screenshots per AI request (the vision model accepts at most 3); the browser sends them in groups. */
+export const MAX_AI_IMAGES = 3;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 /**
  * Total upload per import. Vercel rejects request bodies over 4.5 MB, and

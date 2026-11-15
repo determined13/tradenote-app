@@ -24,7 +24,7 @@ export const closedDealSchema = z.object({
 });
 export type ClosedDeal = z.infer<typeof closedDealSchema>;
 
-/** One closed position as Gemini reads it. */
+/** One closed position as a reader (AI, OCR or a report parser) returns it. */
 export const extractedTradeSchema = z.object({
   symbol: z.string().trim().min(1).max(32),
   side: z.string().transform((v) => v.trim().toLowerCase()).pipe(z.enum(["buy", "sell"])),

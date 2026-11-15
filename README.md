@@ -2,7 +2,7 @@
 
 Jurnal trading otomatis untuk trader MT5 HP: impor dari screenshot atau laporan broker, deteksi emosi trading otomatis, dashboard KPI, kalender P&L, checklist risiko harian dan kalkulator lot. Akses hanya untuk pembeli (email + license key).
 
-Next.js 16 (App Router, Cache Components) · Supabase (database + login) · Gemini (membaca screenshot).
+Next.js 16 (App Router, Cache Components) · Supabase (database + login) · Groq Vision gratis + OCR lokal tesseract.js (membaca screenshot).
 
 ## Setup
 

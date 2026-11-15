@@ -5,15 +5,16 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/format";
 import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
-import { MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
+import { MAX_AI_IMAGES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
 import { factsFromStatement, importQuality, type ImportQuality, type SourceFacts } from "@/lib/import/quality";
-import { canCacheScreenshotRead, hashImage, mergeScreenshotReads, readCache, splitByImage, writeCache } from "@/lib/import/screenshot-cache";
+import { canCacheScreenshotRead, hashImage, mergeScreenshotReads, readCache, splitByImage, writeCache, type ScreenshotRead } from "@/lib/import/screenshot-cache";
 import { buildSaveBatches } from "@/lib/import/save-batches";
 import { parseStatement } from "@/lib/import/statement";
 import { extractedTradeSchema, toTradeRows, withImportOccurrences, type ExtractedTrade, type ImportRow } from "@/lib/import/mt5";
 import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
 import { ImportQualityCard, type DuplicateState } from "./import-quality";
+import { readScreenshotsWithOcr } from "./ocr";
 
 type Mode = "screenshot" | "broker_report";
 type Picked = { id: string; file: File; url: string };
@@ -258,47 +259,72 @@ export function ImportClient({ userScope }: { userScope: string }) {
    */
   async function readScreenshots(fresh: boolean, selected: Picked[], current: number): Promise<ReadResult> {
     const hashes = await Promise.all(selected.map((p) => hashImage(p.file).catch(() => "")));
-    const cache = fresh ? {} : readCache(userScope);
+    const saved = readCache(userScope);
+    const cache = fresh ? {} : saved;
     const cached = selected.map((_, i) => hashes[i] ? cache[hashes[i]] ?? null : null);
     const known = cached.map((entry) => entry?.trades ?? null);
     const todo = selected.map((p, i) => ({ p, i, hash: hashes[i] })).filter((x) => !known[x.i]);
 
-    let server: Extract<ReadResult, { ok: true }> | null = null;
+    // New screenshots go to the AI in small groups. When the AI is not set up,
+    // rate limited or failing, they are read by the local OCR instead.
+    const reads: ScreenshotRead[] = [];
     let unplaced: ExtractedTrade[] = [];
-    if (todo.length) {
-      if (cooldown > 0) return {
-        ok: false,
-        error: `${todo.length} screenshot belum tersimpan di browser ini. Tunggu kuota AI pulih, atau impor laporan MT5 tanpa AI.`,
-        retryAfterSec: cooldown,
-      };
-      const form = new FormData();
-      let total = 0;
-      for (const { p } of todo) {
-        const image = await shrinkImage(p.file);
-        total += image.size;
-        form.append("images", image, p.file.name);
-      }
-      if (total > MAX_UPLOAD_BYTES) {
-        return { ok: false, error: "Total ukuran screenshot terlalu besar. Kurangi jumlahnya, lalu impor sisanya di batch berikutnya." };
-      }
-      const result = await bacaScreenshot(form);
-      if (!result.ok) return result;
-      server = result;
-      // Remember each screenshot's trades, numbered by the AI as image 1, 2, … of this request.
-      const split = splitByImage(result.trades, todo.length);
-      if (split) {
-        todo.forEach((x, k) => (known[x.i] = split[k]));
-        if (canCacheScreenshotRead(result)) {
-          writeCache(userScope, Object.fromEntries(todo.flatMap((x, k) => x.hash && split[k].length ? [[x.hash, { ...result, trades: split[k] }]] : [])));
+    let skipAi = cooldown > 0;
+    let ocrCount = 0;
+    for (let start = 0; start < todo.length; start += MAX_AI_IMAGES) {
+      const group = todo.slice(start, start + MAX_AI_IMAGES);
+      let result: Extract<ReadResult, { ok: true }> | null = null;
+      if (!skipAi) {
+        const form = new FormData();
+        let total = 0;
+        for (const { p } of group) {
+          const image = await shrinkImage(p.file);
+          total += image.size;
+          form.append("images", image, p.file.name);
         }
-      } else {
-        unplaced = result.trades.map((t) => ({ ...t, image: t.image && t.image <= todo.length ? todo[t.image - 1].i + 1 : null }));
+        const answer = total > MAX_UPLOAD_BYTES ? null : await bacaScreenshot(form).catch(() => null);
+        // A lone screenshot needs no numbering from the AI.
+        if (answer?.ok) result = group.length === 1 ? { ...answer, trades: answer.trades.map((t) => ({ ...t, image: 1 })) } : answer;
+        else if (answer && !answer.useOcr) return answer;
+        else {
+          skipAi = true;
+          if (answer?.retryAfterSec && revision.current === current) setCooldown(answer.retryAfterSec);
+        }
       }
+      // An answer without any trade may be a miss: let the OCR below look at the same screenshots.
+      if (result && result.trades.length > 0) {
+        reads.push(result);
+        // Remember each screenshot's trades, numbered by the AI as image 1, 2, … of this request.
+        const split = splitByImage(result.trades, group.length);
+        if (split) {
+          group.forEach((x, k) => (known[x.i] = split[k]));
+          if (canCacheScreenshotRead(result)) {
+            writeCache(userScope, Object.fromEntries(group.flatMap((x, k) => x.hash && split[k].length ? [[x.hash, { ...result, trades: split[k] }]] : [])));
+          }
+        } else {
+          unplaced = [...unplaced, ...result.trades.map((t) => ({ ...t, image: t.image && t.image <= group.length ? group[t.image - 1].i + 1 : null }))];
+        }
+        continue;
+      }
+      // OCR reads are not remembered, so the AI gets another chance next time.
+      let local: ScreenshotRead[];
+      try {
+        local = await readScreenshotsWithOcr(group.map((x) => x.p.file));
+      } catch {
+        return { ok: false, error: "Pembaca OCR lokal gagal dimuat. Cek koneksi internet lalu coba lagi, atau impor file laporan MT5." };
+      }
+      group.forEach((x, k) => {
+        // After "Baca ulang", an earlier AI read of this screenshot still beats OCR.
+        const earlier = x.hash ? saved[x.hash] : undefined;
+        known[x.i] = (earlier ?? local[k]).trades;
+        reads.push(earlier ?? local[k]);
+        if (!earlier) ocrCount++;
+      });
     }
 
     // Number screenshots by their place in the picked list, so twins in one image stay apart.
     const trades = [...known.flatMap((list, i) => (list ?? []).map((t) => ({ ...t, image: i + 1 }))), ...unplaced];
-    const metadata = mergeScreenshotReads([...cached.filter((entry): entry is NonNullable<typeof entry> => entry !== null), ...(server ? [server] : [])]);
+    const metadata = mergeScreenshotReads([...cached.filter((entry): entry is NonNullable<typeof entry> => entry !== null), ...reads]);
     if (!metadata) return { ok: false, error: "Screenshot menunjukkan akun, broker, atau mata uang yang berbeda. Impor tiap akun secara terpisah." };
     const remembered = selected.length - todo.length;
     if (revision.current === current) setFromMemory(remembered);
@@ -307,7 +333,12 @@ export function ImportClient({ userScope }: { userScope: string }) {
       ok: true,
       trades,
       invalid: metadata.invalid,
-      note: metadata.note,
+      note: [
+        metadata.note,
+        ocrCount
+          ? `${ocrCount === selected.length ? "Semua" : ocrCount} screenshot dibaca dengan OCR lokal (tanpa AI). OCR kurang teliti: cek simbol, lot, harga, waktu dan profit tiap baris sebelum menyimpan.`
+          : null,
+      ].filter(Boolean).join(" ") || null,
       detected: metadata.detected,
       account: suggested.account,
       accounts: suggested.accounts,
@@ -401,11 +432,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" onClick={() => read()} disabled={!canRead || busy} className="btn-primary">
           {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
-          {reading
-            ? "AI sedang membaca…"
-            : mode === "screenshot" && cooldown > 0
-              ? "Cek screenshot tersimpan"
-              : "Baca dengan AI"}
+          {reading ? "Sedang membaca…" : mode === "screenshot" ? "Baca screenshot" : "Baca laporan"}
         </button>
         {mode === "screenshot" && picked.length > 0 && !reading && (
           <span className="text-sm text-muted">

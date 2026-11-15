@@ -1,56 +1,39 @@
 import "server-only";
 
-import { SchemaType, type ResponseSchema } from "@google/generative-ai";
 import { z } from "zod";
-import { generateJSON, type GeminiImage } from "@/lib/gemini";
+import { AiUnavailableError, generateJSON, type AiImage } from "@/lib/groq";
 import { toAccountCurrency, type DetectedAccount } from "./accounts";
 import { extractedTradeSchema, type ExtractedTrade } from "./mt5";
 
-const nullableNumber = { type: SchemaType.NUMBER, nullable: true } as const;
-const nullableString = { type: SchemaType.STRING, nullable: true } as const;
-
-const responseSchema: ResponseSchema = {
-  type: SchemaType.OBJECT,
-  properties: {
-    trades: {
-      type: SchemaType.ARRAY,
-      items: {
-        type: SchemaType.OBJECT,
-        properties: {
-          symbol: { type: SchemaType.STRING },
-          side: { type: SchemaType.STRING, format: "enum", enum: ["buy", "sell"] },
-          volume: { type: SchemaType.NUMBER },
-          open_price: { type: SchemaType.NUMBER },
-          close_price: { type: SchemaType.NUMBER },
-          open_time: nullableString,
-          close_time: nullableString,
-          profit: { type: SchemaType.NUMBER },
-          swap: nullableNumber,
-          commission: nullableNumber,
-          ticket: nullableString,
-          ticket_kind: { type: SchemaType.STRING, nullable: true, format: "enum", enum: ["position", "deal"] },
-          stop_loss: nullableNumber,
-          take_profit: nullableNumber,
-          image: { type: SchemaType.INTEGER, nullable: true, description: "1-based number of the screenshot this row is in." },
-        },
-        required: ["symbol", "side", "volume", "open_price", "close_price", "profit", "close_time"],
-      },
-    },
-    account_number: {
-      ...nullableString,
-      description: "The MT5 account/login number, only if clearly shown. Otherwise null.",
-    },
-    account_currency: {
-      ...nullableString,
-      description: "Account currency code (USD, USC or IDR), only if clearly shown. Otherwise null.",
-    },
-    note: {
-      ...nullableString,
-      description: "Short note in Indonesian if some input is not a trade history or is unreadable.",
-    },
-  },
-  required: ["trades"],
-};
+// The answer's shape, spelled out in the prompt (JSON mode guarantees valid JSON, not this shape;
+// every entry is validated with zod afterwards).
+const SHAPE = `
+Answer with one JSON object and nothing else, in exactly this shape:
+{
+  "trades": [
+    {
+      "symbol": string,
+      "side": "buy" | "sell",
+      "volume": number,
+      "open_price": number,
+      "close_price": number,
+      "open_time": string | null,
+      "close_time": string,
+      "profit": number,
+      "swap": number | null,
+      "commission": number | null,
+      "ticket": string | null,
+      "ticket_kind": "position" | "deal" | null,
+      "stop_loss": number | null,
+      "take_profit": number | null,
+      "image": number | null
+    }
+  ],
+  "account_number": string | null,
+  "account_currency": string | null,
+  "note": string | null
+}
+note: a short remark in Indonesian only if some input is not a trade history or is unreadable; otherwise null.`;
 
 const RULES = `
 Rules:
@@ -69,7 +52,8 @@ Rules:
 - Use null for anything not visible. Never guess.
 - account_number / account_currency: fill only when the input clearly shows them (for example
   "A/C No: 12345", "Currency: USC", or a currency code next to the balance). Never guess.
-- If nothing usable is found, return an empty trades list and explain briefly in note.`;
+- If nothing usable is found, return an empty trades list and explain briefly in note.
+${SHAPE}`;
 
 const SCREENSHOT_PROMPT = `These are screenshots of the MetaTrader 5 mobile app, History tab (Positions or Deals).
 Each position row shows the symbol with side and volume (for example "XAUUSD, sell 0.02"),
@@ -97,18 +81,18 @@ const resultSchema = z.object({
 
 export type ExtractResult = {
   trades: ExtractedTrade[];
-  /** Entries Gemini returned that failed validation. */
+  /** Entries the reader returned that failed validation. */
   invalid: number;
   note: string | null;
   /** Account details the input shows, if any. */
   detected: DetectedAccount;
 };
 
-const NO_ACCOUNT: DetectedAccount = { number: null, currency: null, broker: null };
 
 function validate(raw: unknown): ExtractResult {
   const parsed = resultSchema.safeParse(raw);
-  if (!parsed.success) return { trades: [], invalid: 0, note: "Hasil AI tidak bisa dibaca.", detected: NO_ACCOUNT };
+  // JSON mode guarantees JSON, not this shape. A wrong shape is an AI failure, so the caller can fall back.
+  if (!parsed.success) throw new AiUnavailableError("failed", "AI answer has the wrong shape");
 
   const trades: ExtractedTrade[] = [];
   let invalid = 0;
@@ -117,17 +101,18 @@ function validate(raw: unknown): ExtractResult {
     if (trade.success) trades.push(trade.data);
     else invalid++;
   }
+  if (trades.length === 0 && invalid > 0) throw new AiUnavailableError("failed", "AI answer has no usable trade");
   const number = String(parsed.data.account_number ?? "").match(/\d{4,}/)?.[0] ?? null;
   const detected = { number, currency: toAccountCurrency(parsed.data.account_currency), broker: null };
   return { trades, invalid, note: parsed.data.note ?? null, detected };
 }
 
-export async function extractFromScreenshots(images: GeminiImage[]): Promise<ExtractResult> {
-  const raw = await generateJSON(SCREENSHOT_PROMPT, { images, schema: responseSchema, temperature: 0 });
+export async function extractFromScreenshots(images: AiImage[]): Promise<ExtractResult> {
+  const raw = await generateJSON(SCREENSHOT_PROMPT, { images });
   return validate(raw);
 }
 
 export async function extractFromReport(text: string): Promise<ExtractResult> {
-  const raw = await generateJSON(`${REPORT_PROMPT}${text}\n"""`, { schema: responseSchema, temperature: 0 });
+  const raw = await generateJSON(`${REPORT_PROMPT}${text}\n"""`);
   return validate(raw);
 }
