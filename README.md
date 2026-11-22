@@ -16,6 +16,7 @@ Next.js 16 (App Router, Cache Components) · Supabase (database + login) · Groq
    - `supabase/migrations/20261026000000_audit_fixes.sql`
    - `supabase/migrations/20261027000000_import_reconciliation.sql`
    - `supabase/migrations/20261027010000_legacy_import_data.sql`
+   - `supabase/migrations/20261122000000_bond_market.sql`
 3. **Matikan pendaftaran publik** di Supabase → Authentication → Sign In / Providers → nonaktifkan "Allow new users to sign up". Akun pembeli dibuat otomatis oleh server saat login pertama.
 4. **Buat lisensi pertama** untuk tes:
    ```bash

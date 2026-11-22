@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
 import { EmotionBadge } from "@/components/emotion-badge";
-import { overlotThreshold } from "@/lib/analytics/insights";
+import { isOverlot, overlotThreshold } from "@/lib/analytics/insights";
 import { labelEmotions } from "@/lib/analytics/psychology";
 import { AccountSwitcher } from "@/components/account-switcher";
 import { getSelectedAccount } from "@/lib/data";
@@ -119,8 +119,8 @@ async function TradeTable({ searchParams }: Pick<PageProps<"/trades">, "searchPa
                   </td>
                   <td className="num px-2 py-2.5 text-right">
                     <span className="inline-flex items-center justify-end gap-1.5">
-                      {overlot != null && t.quantity >= overlot - 1e-9 && (
-                        <span title="Lot minimal 2× lot biasamu" className="rounded border border-loss/40 px-1 font-mono text-[9px] font-semibold text-loss">
+                      {isOverlot(overlot, t) && (
+                        <span title="Ukuran minimal 2× ukuran biasamu di jenis pasar ini" className="rounded border border-loss/40 px-1 font-mono text-[9px] font-semibold text-loss">
                           OVERLOT
                         </span>
                       )}

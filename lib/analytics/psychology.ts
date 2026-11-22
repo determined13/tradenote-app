@@ -12,8 +12,12 @@ export const EMOTION_RULES = {
   layeringWindowMinutes: 5,
 } as const;
 
+import { lotUnit } from "./lot-unit";
+
 export type PsychTrade = {
   id: string;
+  /** Market of the symbol; sizes are only compared within the same unit (lots or shares). */
+  market?: string | null;
   /** Optional: lets the advice engine spot adding to a losing position. */
   entry_price?: number;
   symbol: string;
@@ -100,7 +104,8 @@ export function labelEmotions<T extends PsychTrade>(trades: T[]): LabeledTrade<T
   ): LabeledTrade<T> {
     if (previous && (previous.pnl ?? 0) < 0) {
       const gap = openedAt - time(previous.closed_at!);
-      if (gap <= rules.revengeWindowMinutes * MINUTE && trade.quantity >= previous.quantity * rules.revengeLotMultiplier) {
+      const comparable = lotUnit(trade.market) === lotUnit(previous.market);
+      if (comparable && gap <= rules.revengeWindowMinutes * MINUTE && trade.quantity >= previous.quantity * rules.revengeLotMultiplier) {
         return {
           ...trade,
           emotion: "REVENGE TRADING",

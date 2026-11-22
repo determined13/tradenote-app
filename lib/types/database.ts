@@ -11,6 +11,7 @@ export type TradeMarket =
   | "commodities"
   | "futures"
   | "options"
+  | "bonds"
   | "other";
 export type TradeDirection = "long" | "short";
 export type TradeStatus = "open" | "closed" | "cancelled";

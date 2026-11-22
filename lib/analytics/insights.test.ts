@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildInsights, overlotThreshold, type InsightTrade } from "./insights";
+import { buildInsights, isOverlot, overlotThreshold, type InsightTrade } from "./insights";
 import { labelEmotions } from "./psychology";
 
 const opts = {
@@ -172,7 +172,19 @@ describe("new rules from the report reviews", () => {
 
 describe("overlotThreshold", () => {
   it("is twice the usual lot once there is enough history", () => {
-    expect(overlotThreshold(Array.from({ length: 12 }, (_, i) => ({ quantity: i < 9 ? 0.1 : 0.5 })))).toBe(0.2);
+    expect(overlotThreshold(Array.from({ length: 12 }, (_, i) => ({ quantity: i < 9 ? 0.1 : 0.5 })))).toEqual({ lots: 0.2 });
     expect(overlotThreshold([{ quantity: 1 }])).toBeNull();
+  });
+
+  it("keeps lots and shares apart, so 100 shares are not overlot next to 0.01 lot", () => {
+    const forex = Array.from({ length: 10 }, () => ({ quantity: 0.01, market: "forex" }));
+    const stocks = Array.from({ length: 10 }, () => ({ quantity: 100, market: "stocks" }));
+    const rule = overlotThreshold([...forex, ...stocks]);
+    expect(rule).toEqual({ lots: 0.02, shares: 200 });
+    expect(isOverlot(rule, { quantity: 100, market: "stocks" })).toBe(false);
+    expect(isOverlot(rule, { quantity: 300, market: "stocks" })).toBe(true);
+    expect(isOverlot(rule, { quantity: 0.05, market: "forex" })).toBe(true);
+    expect(isOverlot(rule, { quantity: 0.05, market: "bonds" })).toBe(true);
+    expect(isOverlot(overlotThreshold(stocks), { quantity: 5, market: "forex" })).toBe(false);
   });
 });

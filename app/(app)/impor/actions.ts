@@ -292,12 +292,19 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
     }
     // Even a no-op plan must validate the account revision: another tab could
     // have deleted or changed those apparent duplicates after our read.
-    const { error } = await supabase.rpc("apply_trade_import", {
-      account: accountId,
-      expected_revision: version.trade_revision ?? 0,
-      changes: plan.changes as unknown as Json,
-      removals: plan.removals as unknown as Json,
-    });
+    const apply = (changes: typeof plan.changes) =>
+      supabase.rpc("apply_trade_import", {
+        account: accountId,
+        expected_revision: version.trade_revision ?? 0,
+        changes: changes as unknown as Json,
+        removals: plan.removals as unknown as Json,
+      });
+    let { error } = await apply(plan.changes);
+    // 23514: the database does not accept the "bonds" market yet (migration of
+    // 22 November 2026 not run). Save those trades as "other" instead of failing.
+    if (error?.code === "23514" && plan.changes.some((c) => c.row.market === "bonds")) {
+      ({ error } = await apply(plan.changes.map((c) => (c.row.market === "bonds" ? { ...c, row: { ...c.row, market: "other" } } : c))));
+    }
     if (!error) {
       revalidatePath("/", "layout");
       return { ok: true, inserted: plan.inserted, updated: plan.updated, duplicates: plan.duplicates, accountId };

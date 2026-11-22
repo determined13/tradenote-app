@@ -29,6 +29,7 @@ export const TRADE_MARKETS = [
   "commodities",
   "futures",
   "options",
+  "bonds",
   "other",
 ] as const satisfies readonly TradeMarket[];
 

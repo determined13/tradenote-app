@@ -3,6 +3,7 @@
 // each. Rule-based and explainable. About discipline and risk management only,
 // never about what to buy or sell.
 
+import { isOverlot, overlotThreshold, type OverlotRule } from "./lot-unit";
 import { formatMoney, formatPercent } from "@/lib/format";
 import type { AccountCurrency } from "@/lib/types/trade";
 import { afterBigDays, findHedges, isStopOut, stopLossCoverage, type ReviewTrade } from "./review";
@@ -54,12 +55,7 @@ function duration(ms: number) {
   return `${Math.round(hours / 24)} hari`;
 }
 
-/** Lot size from which a trade counts as overlot: twice the trader's usual (median) lot. */
-export function overlotThreshold(trades: { quantity: number }[]): number | null {
-  if (trades.length < 10) return null;
-  const usual = median(trades.map((t) => t.quantity));
-  return usual > 0 ? usual * 2 : null;
-}
+export { isOverlot, overlotThreshold, type OverlotRule } from "./lot-unit";
 
 export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insight[] {
   const trades = all.filter((t) => t.pnl != null && t.closed_at);
@@ -116,10 +112,9 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
   }
 
   // 3. Overlot, and lots raised step by step while stacking (martingale / grid).
-  const threshold = overlotThreshold(trades);
-  if (threshold) {
-    const usual = threshold / 2;
-    const overlot = trades.filter((t) => t.quantity >= threshold - 1e-9);
+  const rule = overlotThreshold(trades);
+  if (rule) {
+    const overlot = trades.filter((t) => isOverlot(rule, t));
     const overlotNet = sum(overlot.map((t) => t.pnl!));
     if (overlot.length >= 3 && overlotNet < 0) {
       const overlotLoss = -sum(overlot.filter((t) => t.pnl! < 0).map((t) => t.pnl!));
@@ -128,7 +123,7 @@ export function buildInsights(all: InsightTrade[], opts: InsightOptions): Insigh
       rule: "Pakai lot dari kalkulator risiko untuk setiap entry",
         tone: "danger",
         title: "Lot terlalu besar (overlot)",
-        finding: `${overlot.length} trade memakai lot ${lot(threshold)} atau lebih, 2× lot biasamu (${lot(usual)}). Hasilnya ${money(overlotNet)}, atau ${formatPercent(grossLoss ? overlotLoss / grossLoss : 0, 0)} dari seluruh rugimu.`,
+        finding: `${overlot.length} trade memakai ${sizeLimits(rule)}, 2× ukuran biasamu. Hasilnya ${money(overlotNet)}, atau ${formatPercent(grossLoss ? overlotLoss / grossLoss : 0, 0)} dari seluruh rugimu.`,
         advice: `Hitung lot dengan kalkulator di menu Checklist & Lot (risiko ${opts.riskPct}% per trade) dan pakai lot itu secara konsisten. Jangan menaikkan lot karena ingin cepat menutup rugi.`,
         impact: -overlotNet,
       });
@@ -408,4 +403,12 @@ function lotLadders(trades: InsightTrade[]) {
     if (run.length >= 3) ladders.push(run);
   }
   return ladders;
+}
+
+/** "lot 0.2 atau lebih" / "100 lembar atau lebih", per unit in the rule. */
+function sizeLimits(rule: NonNullable<OverlotRule>): string {
+  const parts = [];
+  if (rule.lots != null) parts.push(`lot ${lot(rule.lots)} atau lebih`);
+  if (rule.shares != null) parts.push(`${lot(rule.shares)} lembar saham atau lebih`);
+  return parts.join(" / ");
 }

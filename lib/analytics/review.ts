@@ -2,6 +2,7 @@
 // stop loss coverage, months, weekly rule-keeping and the last day's lesson.
 // Pure functions over labelled trades. Reviews the past; never says what to trade next.
 
+import { isOverlot, type OverlotRule } from "./lot-unit";
 import type { LabeledTrade, PsychTrade } from "./psychology";
 
 export type ReviewTrade = LabeledTrade<
@@ -70,7 +71,7 @@ function describe(
   kind: "best" | "worst",
   hedges: Map<string, string[]>,
   byId: Map<string, ReviewTrade>,
-  overlot: number | null,
+  overlot: OverlotRule,
 ): NotableTrade {
   const notes: string[] = [];
   // The deliberate hedge: an opposite trade opened within 5 minutes.
@@ -83,12 +84,12 @@ function describe(
   if (isStopOut(t)) notes.push("Stop-out");
   if (missingStopLoss(t)) notes.push("Tanpa SL");
   else if (!stopLossKnown(t)) notes.push("SL tidak tercatat");
-  if (overlot != null && t.quantity >= overlot - 1e-9) notes.push("Overlot");
+  if (isOverlot(overlot, t)) notes.push("Overlot");
   if (t.emotion !== "TENANG") notes.push(t.emotion);
 
   let lesson: string;
   if (kind === "best") {
-    const risky = isStopOut(t) || hedges.has(t.id) || (overlot != null && t.quantity >= overlot - 1e-9) || t.emotion !== "TENANG";
+    const risky = isStopOut(t) || hedges.has(t.id) || (isOverlot(overlot, t)) || t.emotion !== "TENANG";
     if (pair.length) lesson = `Profit ini dibarengi posisi berlawanan; hasil gabungannya ${pairPnl! >= 0 ? "+" : ""}${pairPnl}. Nilai hasil satu ide secara utuh, bukan per tiket.`;
     else if (missingStopLoss(t)) lesson = "Profit tanpa stop loss belum membuktikan rencana risiko yang baik. Catat setupnya, lalu ulangi dengan SL terpasang.";
     else if (risky) lesson = `Profit ini datang dari kondisi berisiko (${notes.join(", ")}). Hasil bagus, tapi bukan pola untuk diulang.`;
@@ -97,7 +98,7 @@ function describe(
   } else if (isStopOut(t)) lesson = "Ditutup paksa broker karena margin tidak cukup. Batasi total lot terbuka supaya tidak sampai stop-out.";
   else if (pair.length) lesson = `Hedge tidak menghapus rugi; hasil gabungannya ${pairPnl! >= 0 ? "+" : ""}${pairPnl}. Lebih baik cut loss daripada membuka posisi lawan.`;
   else if (missingStopLoss(t)) lesson = "Tanpa stop loss, rugi dibiarkan membesar. Pasang SL sejak entry dan jangan digeser menjauh.";
-  else if (overlot != null && t.quantity >= overlot - 1e-9) lesson = "Lot jauh di atas biasanya membuat rugi ini membesar. Pakai lot dari kalkulator risiko.";
+  else if (isOverlot(overlot, t)) lesson = "Lot jauh di atas biasanya membuat rugi ini membesar. Pakai lot dari kalkulator risiko.";
   else if (t.emotion === "REVENGE TRADING") lesson = "Dibuka sesaat setelah rugi dengan lot lebih besar. Ambil jeda setelah loss.";
   else if (t.emotion === "FOMO / LAYERING") lesson = "Bagian dari posisi yang ditumpuk searah. Batasi jumlah posisi per simbol.";
   else if (!stopLossKnown(t)) lesson = "Data stop loss tidak tersedia, jadi kepatuhan terhadap SL belum bisa dinilai. Cocokkan trade ini dengan rencana risikomu.";
@@ -106,7 +107,7 @@ function describe(
   return { trade: t, notes, pairPnl, lesson };
 }
 
-export function notableTrades(trades: ReviewTrade[], overlot: number | null, count = 3) {
+export function notableTrades(trades: ReviewTrade[], overlot: OverlotRule, count = 3) {
   const list = closed(trades);
   const hedges = findHedges(list);
   const byId = new Map(list.map((t) => [t.id, t]));
@@ -145,11 +146,11 @@ export function monthlyBreakdown(trades: ReviewTrade[], dayOf: (iso: string) => 
 }
 
 /** A trade that broke a rule: revenge, stacked layering, overlot or a stop-out. */
-export function breaksRule(t: ReviewTrade, overlot: number | null) {
+export function breaksRule(t: ReviewTrade, overlot: OverlotRule) {
   return (
     t.emotion === "REVENGE TRADING" ||
     (t.emotion === "FOMO / LAYERING" && t.emotionMeta.stacked === true) ||
-    (overlot != null && t.quantity >= overlot - 1e-9) ||
+    (isOverlot(overlot, t)) ||
     isStopOut(t)
   );
 }
@@ -167,7 +168,7 @@ function weekStart(day: string) {
  * Rule-keeping per week, and how disciplined weeks compare with the others
  * (weeks at or below the median share of rule-breaking trades).
  */
-export function weeklyAdherence(trades: ReviewTrade[], overlot: number | null, dayOf: (iso: string) => string) {
+export function weeklyAdherence(trades: ReviewTrade[], overlot: OverlotRule, dayOf: (iso: string) => string) {
   const weeks = new Map<string, WeekRow>();
   for (const t of closed(trades)) {
     const key = weekStart(dayOf(t.opened_at));
@@ -231,7 +232,7 @@ export type DayLesson = {
 };
 
 /** What the last trading day shows, and one lesson to carry into the next session. */
-export function lastDayLesson(trades: ReviewTrade[], overlot: number | null, dayOf: (iso: string) => string): DayLesson | null {
+export function lastDayLesson(trades: ReviewTrade[], overlot: OverlotRule, dayOf: (iso: string) => string): DayLesson | null {
   const list = closed(trades);
   if (!list.length) return null;
   const day = list.map((t) => dayOf(t.closed_at!)).sort().at(-1)!;
@@ -243,7 +244,7 @@ export function lastDayLesson(trades: ReviewTrade[], overlot: number | null, day
   const breaks = [
     group("Revenge trading", (t) => t.emotion === "REVENGE TRADING"),
     group("Menumpuk posisi", (t) => t.emotion === "FOMO / LAYERING" && t.emotionMeta.stacked === true),
-    group("Overlot", (t) => overlot != null && t.quantity >= overlot - 1e-9),
+    group("Overlot", (t) => isOverlot(overlot, t)),
     group("Stop-out", isStopOut),
     group("Tanpa SL", missingStopLoss),
   ].filter((b) => b.count > 0);

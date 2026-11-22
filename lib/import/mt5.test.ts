@@ -36,6 +36,32 @@ describe("parseMt5Time", () => {
   });
 });
 
+describe("inferMarket: stocks and bonds", () => {
+  it.each([
+    ["AAPL.US", "stocks"],
+    ["#TSLA", "stocks"],
+    ["NVDA.NAS", "stocks"],
+    ["MSFT", "stocks"],
+    ["AAPL.cash", "stocks"],
+    ["BBCA.JK", "stocks"],
+    ["TLKM.IDX", "stocks"],
+    ["US10Y", "bonds"],
+    ["US02Y", "bonds"],
+    ["UST10Y", "bonds"],
+    ["TNOTE", "bonds"],
+    ["TLT", "bonds"],
+    ["TLT.US", "bonds"],
+    ["BUND", "bonds"],
+    ["US500", "indices"],
+    ["IHSG", "indices"],
+    ["DXY", "other"],
+    ["XAUUSD", "commodities"],
+    ["EURUSD.m", "forex"],
+    ["GBPUSDc", "forex"],
+    ["#XMRUSD", "crypto"],
+  ])("%s -> %s", (symbol, market) => expect(inferMarket(symbol)).toBe(market));
+});
+
 describe("inferMarket", () => {
   it.each([
     ["XAUUSDm", "commodities"],
@@ -44,7 +70,7 @@ describe("inferMarket", () => {
     ["#XMRUSD", "crypto"],
     ["US30", "indices"],
     ["NAS100", "indices"],
-    ["AAPL", "other"],
+    ["AAPL", "stocks"],
   ])("%s → %s", (symbol, market) => expect(inferMarket(symbol)).toBe(market));
 });
 

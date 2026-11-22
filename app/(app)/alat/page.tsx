@@ -76,7 +76,7 @@ async function Tools({ searchParams }: Pick<PageProps<"/alat">, "searchParams">)
     clockKnown: clock.known,
     nowMs,
     lastClosed: clock.lastClosed,
-    overlotThreshold: overlot,
+    overlotThreshold: overlot?.lots ?? null,
   };
 
   return (

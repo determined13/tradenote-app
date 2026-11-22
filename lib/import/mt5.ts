@@ -88,13 +88,32 @@ export function parseMt5Time(value: string | null): string | null {
   return Number.isNaN(Date.parse(iso)) ? null : iso;
 }
 
+/** US Treasury and other government bond symbols, and the main Treasury ETFs. */
+const BONDS = /^(US|UST|T)(0?2|0?5|10|20|30)Y(R)?$|^(TNOTE|TBOND|USTBOND|USTNOTE|UST|BUND|BOBL|SCHATZ|GILT|BTP|OAT|JGB|IDGB)$|BOND|^(TLT|IEF|SHY|IEI|TLH|GOVT|BND|AGG|SGOV|BIL|VGIT|VGLT|SCHO|SCHR)$/;
+/** Index and commodity tickers that look like stock tickers. */
+const NOT_STOCKS = /^(DXY|USDX|VIX|OIL|GAS|NGAS|COPPER|COCOA|COFFEE|SUGAR|CORN|WHEAT|SOYBEAN|COTTON)$/;
+/** Exchange suffixes of stock CFDs; ".JK" and ".IDX" are the Indonesia Stock Exchange. */
+const EXCHANGE = /[._\-:](US|NAS|NASDAQ|NYSE|NYS|OQ|ARCA|AMEX|JK|IDX)$/;
+/** Account-type suffixes brokers add to any symbol ("EURUSD.m", "AAPL.cash"). */
+const ACCOUNT_SUFFIX = /[._\-](CASH|M|R|C|PRO|ECN|STP|RAW)$/;
+
+/**
+ * Market of an MT5 symbol. Stock CFDs usually carry an exchange suffix or a
+ * "#" prefix ("AAPL.US", "#TSLA", "NVDA.NAS", "BBCA.JK" for Indonesian
+ * stocks); a bare ticker of 1-5 letters is a stock too.
+ */
 export function inferMarket(symbol: string): TradeMarket {
+  const upper = symbol.toUpperCase().trim();
   // Brokers prefix some symbols, for example "#XMRUSD" for crypto CFDs.
-  const s = symbol.toUpperCase().replace(/^[^A-Z0-9]+/, "");
+  const s = upper.replace(/^[^A-Z0-9]+/, "");
+  const base = s.replace(ACCOUNT_SUFFIX, "").replace(EXCHANGE, "");
+  if (BONDS.test(base)) return "bonds";
   if (/^(XAU|XAG|XPT|XPD|GOLD|SILVER|USOIL|UKOIL|WTI|BRENT|XNG|NGAS)/.test(s)) return "commodities";
   if (/(BTC|ETH|SOL|XRP|LTC|DOGE|ADA|BNB|USDT|XMR|BCH|DOT|LINK|AVAX|MATIC|POL|TRX|SHIB|TON|XLM|ATOM|NEAR|UNI|ETC|DASH|ZEC)/.test(s)) return "crypto";
-  if (/(US30|US100|US500|NAS|SPX|DJ|DOW|GER|DE40|DAX|UK100|FTSE|JP225|NIKKEI|HK50|AUS200|STOXX)/.test(s)) return "indices";
+  if (/(US30|US100|US500|US2000|NAS100|USTEC|SPX|SP500|DJ30|DOW|GER|DE40|DAX|UK100|FTSE|JP225|NIKKEI|HK50|AUS200|STOXX|IDX30|JKSE|IHSG|LQ45)/.test(s)) return "indices";
+  if (EXCHANGE.test(s.replace(ACCOUNT_SUFFIX, "")) || /^#[A-Z]{1,5}$/.test(upper)) return "stocks";
   if (/^[A-Z]{6}/.test(s)) return "forex";
+  if (/^[A-Z]{1,5}$/.test(base) && !NOT_STOCKS.test(base)) return "stocks";
   return "other";
 }
 
