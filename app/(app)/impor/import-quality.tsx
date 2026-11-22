@@ -1,5 +1,6 @@
 import { CircleCheck, Info, TriangleAlert } from "lucide-react";
-import { formatSigned } from "@/lib/format";
+import { formatMoney } from "@/lib/format";
+import type { AccountCurrency } from "@/lib/types/trade";
 import type { ImportQuality, QualityLine } from "@/lib/import/quality";
 
 /** Trades of this import already saved in the chosen account. */
@@ -18,11 +19,15 @@ export function ImportQualityCard({
   quality,
   duplicates,
   screenshot,
+  currency,
 }: {
   quality: ImportQuality;
   duplicates: DuplicateState;
   screenshot: boolean;
+  /** Currency of the account the import goes to. */
+  currency: AccountCurrency;
 }) {
+  const money = (value: number) => formatMoney(value, currency, { sign: true });
   const skipped = totalOf(quality.skipped);
   const { total } = quality;
   const totalLabel = total?.kind === "net" ? "net" : total?.kind === "gross" ? "sebelum biaya" : "terbaca";
@@ -60,10 +65,10 @@ export function ImportQualityCard({
         {total ? (
           <Tile
             label="Total vs laporan"
-            value={total.matches == null ? "Belum bisa dicek" : total.matches ? "Cocok" : formatSigned(total.diff)}
+            value={total.matches == null ? "Belum bisa dicek" : total.matches ? "Cocok" : money(total.diff)}
             icon={total.matches == null ? <Info className="size-4" /> : total.matches ? <CircleCheck className="size-4" /> : <TriangleAlert className="size-4" />}
             tone={total.matches == null ? "text-muted" : total.matches ? "text-profit" : "text-warn"}
-            hint={total.matches == null ? "laporan tidak menjelaskan apakah totalnya sudah termasuk biaya" : total.matches ? `total ${totalLabel} · laporan ${formatSigned(total.reported)}` : `selisih ${totalLabel} · laporan ${formatSigned(total.reported)} · terbaca ${formatSigned(total.read)}`}
+            hint={total.matches == null ? "laporan tidak menjelaskan apakah totalnya sudah termasuk biaya" : total.matches ? `total ${totalLabel} · laporan ${money(total.reported)}` : `selisih ${totalLabel} · laporan ${money(total.reported)} · terbaca ${money(total.read)}`}
           />
         ) : (
           <Tile

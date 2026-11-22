@@ -77,4 +77,38 @@ describe("parseMt5OcrText", () => {
     expect(trades).toEqual([]);
     expect(invalid).toBe(1);
   });
+
+  it("reads Rupiah accounts: spaces, dots or commas as thousands, never cut to hundreds", () => {
+    const { trades, invalid } = parseMt5OcrText([
+      "XAUUSD, sell 0.02              -250.000",
+      "2645.30 → 2650.50 2026.11.20 09:00:00",
+      "XAUUSD, buy 0.10                 2 450 000",
+      "2650.50 → 2665.80 2026.11.20 10:00:00",
+      "EURUSD, buy 0.01               150,000.00",
+      "1.08500 → 1.09500 2026.11.20 11:00:00",
+      "GBPUSD, sell 0.05",
+      "-8 000",
+      "1.30000 1.30010 2026.11.20 12:00:00",
+      "S/L: 1.30500   Swap: -1 500",
+    ].join("\n"), "IDR");
+    expect(invalid).toBe(0);
+    expect(trades.map((t) => [t.symbol, t.open_price, t.close_price, t.profit])).toEqual([
+      ["XAUUSD", 2645.3, 2650.5, -250000],
+      ["XAUUSD", 2650.5, 2665.8, 2450000],
+      ["EURUSD", 1.085, 1.095, 150000],
+      ["GBPUSD", 1.3, 1.3001, -8000],
+    ]);
+    expect(trades[3]).toMatchObject({ stop_loss: 1.305, swap: -1500 });
+  });
+
+  it("does not take a Rupiah-style amount for dollars", () => {
+    // In a dollar account "250.000" is not a valid MT5 amount (two decimals), so the row is not guessed.
+    const { trades } = parseMt5OcrText("XAUUSD, sell 0.02 -10.40\n2650.50 → 2645.30 2026.11.20 09:00:00", "USD");
+    expect(trades[0].profit).toBe(10.4);
+  });
+
+  it("does not take a position ID that lost its # for a Rupiah profit", () => {
+    const { trades } = parseMt5OcrText("XAUUSD, sell 0.02\n2650.50 → 2645.30 2024.11.05 14:23:11\n51234567\n150 000", "IDR");
+    expect(trades[0].profit).toBe(150000);
+  });
 });

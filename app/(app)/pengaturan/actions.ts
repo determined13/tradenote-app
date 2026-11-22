@@ -85,6 +85,22 @@ export async function simpanAkun(_prev: SettingsState, formData: FormData): Prom
   return { ok: true };
 }
 
+/**
+ * Changes only the currency of an account (the dashboard toggle). Amounts are
+ * not converted: this fixes an account that was saved with the wrong currency.
+ */
+export async function ubahMataUangAkun(formData: FormData) {
+  const { supabase } = await requireUser();
+  const parsed = z
+    .object({ id: z.uuid(), currency: z.enum(["IDR", "USD", "USC"]) })
+    .safeParse({ id: formData.get("id"), currency: formData.get("currency") });
+  if (!parsed.success) return;
+  // Row Level Security makes sure only the owner's account changes.
+  const { error } = await supabase.from("trading_accounts").update({ currency: parsed.data.currency }).eq("id", parsed.data.id);
+  if (error) console.error("Changing account currency failed", error);
+  revalidatePath("/", "layout");
+}
+
 /** Deletes an account and all its trades. */
 export async function hapusAkun(formData: FormData) {
   const { supabase } = await requireUser();

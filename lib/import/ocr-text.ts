@@ -11,7 +11,9 @@
 // price result alone (swap and commission are separate), so the sign is taken
 // from the price move, which OCR reads far more reliably than a thin "-".
 
+import type { AccountCurrency } from "@/lib/types/trade";
 import type { ExtractedTrade } from "./mt5";
+import { sanitizeAmount } from "./sanitize";
 
 export type OcrTrade = Omit<ExtractedTrade, "image" | "occurrence" | "close_reason" | "closed_deals">;
 
@@ -25,8 +27,6 @@ const normalize = (line: string) =>
   line
     .replace(/[\u2212\u2013\u2014]/g, "-")
     .replace(/\u00a0/g, " ")
-    // "1,207.50" → "1207.50": a comma before exactly three digits is a thousands separator.
-    .replace(/(\d),(?=\d{3}(?!\d))/g, "$1")
     .trim();
 
 function toNumber(text: string): number | null {
@@ -43,27 +43,42 @@ function readTime(line: string): { time: string; rest: string } | null {
   return { time: `${y}.${mo}.${d} ${h.padStart(2, "0")}:${mi}:${s ?? "00"}`, rest: line.replace(all, " ") };
 }
 
-/** The last signed amount in a text, such as "-1 691.48" or "+12.30". */
-function lastAmount(text: string): number | null {
-  const matches = [...text.matchAll(/[-+]?\s?\d[\d ]*[.,]\d{1,2}(?!\d)/g)];
-  const last = matches.at(-1)?.[0];
-  return last ? toNumber(last.replace(/\s/g, "")) : null;
+/**
+ * Amounts as MT5 shows them. Dollar and cent accounts always show two decimals
+ * ("-1 691.48", "1,207.50"). Rupiah accounts show whole rupiah grouped by
+ * spaces, dots or commas ("150 000", "-250.000", "150,000.00"), or a small
+ * plain number ("8000").
+ */
+const AMOUNT: Record<"rupiah" | "decimal", RegExp> = {
+  decimal: /[-+]?\s?\d{1,3}(?:[ ,]\d{3})*(?:[.,]\d{1,2})(?!\d)|[-+]?\s?\d+[.,]\d{1,2}(?!\d)/g,
+  // Amounts of 100 000 and more are always grouped in MT5; a long bare number is an ID.
+  rupiah: /[-+]?\s?\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d{1,2})?(?!\d)|[-+]?\s?(?<![\d.,])\d+[.,]\d{1,2}(?!\d)|[-+]?\s?(?<![\d.,])\d{1,5}(?!\d)/g,
+};
+
+/** The last signed amount in a text, read in the account's currency. */
+function lastAmount(text: string, currency: AccountCurrency | null): number | null {
+  const pattern = AMOUNT[currency === "IDR" ? "rupiah" : "decimal"];
+  const last = [...text.matchAll(pattern)].at(-1)?.[0];
+  return last ? sanitizeAmount(last.replace(/^([-+])\s/, "$1"), currency) : null;
 }
 
-/** A labelled value such as "S/L: 2655.00"; 0 when shown as empty ("-"), undefined when the label is absent. */
-function labelled(lines: string[], label: RegExp): number | undefined {
+/**
+ * A labelled value such as "S/L: 2655.00"; 0 when shown as empty ("-"),
+ * undefined when the label is absent. `read` parses the value (price or amount).
+ */
+function labelled(lines: string[], label: RegExp, read: (text: string) => number | null = toNumber): number | undefined {
   for (const line of lines) {
     const m = line.match(label);
     if (!m) continue;
     const value = m[1]?.trim() ?? "";
     if (!value || /^-+$/.test(value)) return 0;
-    const n = toNumber(value);
+    const n = read(value);
     if (n != null) return n;
   }
   return undefined;
 }
 
-function buildTrade(head: RegExpMatchArray, block: string[]): OcrTrade | null {
+function buildTrade(head: RegExpMatchArray, block: string[], currency: AccountCurrency | null): OcrTrade | null {
   const volume = toNumber(head[3]);
   if (!volume || volume <= 0) return null;
 
@@ -76,7 +91,8 @@ function buildTrade(head: RegExpMatchArray, block: string[]): OcrTrade | null {
   let firstTime: string | null = null;
   for (const line of block) {
     const timed = readTime(line);
-    const rest = timed?.rest ?? line;
+    // "64,000.10" → "64000.10": in a price, a comma before exactly three digits groups thousands.
+    const rest = (timed?.rest ?? line).replace(/(\d),(?=\d{3}(?!\d))/g, "$1");
     const labelledLine = /[A-Za-z]{3,}/.test(rest);
     if (timed) {
       firstTime ??= timed.time;
@@ -100,10 +116,14 @@ function buildTrade(head: RegExpMatchArray, block: string[]): OcrTrade | null {
   if (openTime && openTime > closeTime) openTime = null;
 
   // Profit sits at the end of the head line, or alone on the next line.
-  let profit = lastAmount(head[4] ?? "");
+  let profit = lastAmount(head[4] ?? "", currency);
   if (profit == null) {
-    const alone = block.find((line) => /^[-+]?\s?\d[\d ]*[.,]\d{1,2}$/.test(line));
-    profit = alone ? lastAmount(alone) : null;
+    // A line holding nothing but the amount (dates and prices lines hold more).
+    const alone = block.find((line) => {
+      const found = [...line.matchAll(AMOUNT[currency === "IDR" ? "rupiah" : "decimal"])];
+      return found.length === 1 && found[0][0].replace(/\s/g, "") === line.replace(/\s/g, "");
+    });
+    profit = alone ? lastAmount(alone, currency) : null;
   }
   if (profit == null) return null;
 
@@ -125,8 +145,8 @@ function buildTrade(head: RegExpMatchArray, block: string[]): OcrTrade | null {
     open_time: openTime,
     close_time: closeTime,
     profit,
-    swap: labelled(block, /Swap\s*[:;]?\s*(-?[\d.\s]*)/i) ?? null,
-    commission: labelled(block, /(?:Commission|Charges|Komisi)\s*[:;]?\s*(-?[\d.\s]*)/i) ?? null,
+    swap: labelled(block, /Swap\s*[:;]?\s*(-?[\d.,\s]*)/i, (v) => sanitizeAmount(v, currency)) ?? null,
+    commission: labelled(block, /(?:Commission|Charges|Komisi)\s*[:;]?\s*(-?[\d.,\s]*)/i, (v) => sanitizeAmount(v, currency)) ?? null,
     ticket,
     // OCR cannot tell a position ID from a deal ID.
     ticket_kind: null,
@@ -140,7 +160,7 @@ function buildTrade(head: RegExpMatchArray, block: string[]): OcrTrade | null {
  * Closed positions found in OCR text. `invalid` counts rows that start like a
  * position ("XAUUSD, sell 0.02") but whose prices, time or profit were unreadable.
  */
-export function parseMt5OcrText(text: string): { trades: OcrTrade[]; invalid: number } {
+export function parseMt5OcrText(text: string, currency: AccountCurrency | null = null): { trades: OcrTrade[]; invalid: number } {
   const lines = text.split(/\r?\n/).map(normalize).filter(Boolean);
   const trades: OcrTrade[] = [];
   let invalid = 0;
@@ -151,7 +171,7 @@ export function parseMt5OcrText(text: string): { trades: OcrTrade[]; invalid: nu
     // Everything up to the next position belongs to this one.
     const block: string[] = [];
     for (let j = i + 1; j < lines.length && !HEAD.test(lines[j]); j++) block.push(lines[j]);
-    const trade = buildTrade(head, block);
+    const trade = buildTrade(head, block, currency);
     if (trade) trades.push(trade);
     else invalid++;
   }

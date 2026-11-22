@@ -8,6 +8,7 @@ import { labelEmotions, summarizeEmotions } from "@/lib/analytics/psychology";
 import { calendarMonth } from "@/lib/analytics/calendar";
 import { computeKpis, equityCurve } from "@/lib/analytics/stats";
 import { AccountSwitcher } from "@/components/account-switcher";
+import { AccountCurrency } from "@/components/account-currency";
 import { AdvicePanel } from "@/components/advice-panel";
 import { ReviewSection } from "@/components/review-section";
 import { buildInsights, overlotThreshold } from "@/lib/analytics/insights";
@@ -95,6 +96,7 @@ async function Dashboard({ searchParams }: Pick<PageProps<"/">, "searchParams">)
       </header>
 
       <AccountSwitcher accounts={accounts} currentId={account.id} basePath="/" />
+      <AccountCurrency accountId={account.id} currency={currency} />
 
       <section className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 md:grid-cols-3">
         {cards.map((c) => (

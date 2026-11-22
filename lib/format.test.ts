@@ -7,8 +7,9 @@ describe("formatMoney", () => {
   it("formats each account currency", () => {
     expect(formatMoney(1234.5, "USD")).toBe("$1,234.50");
     expect(formatMoney(-12.3, "USC", { sign: true })).toBe("-12.30 USC");
-    expect(formatMoney(914941.21, "IDR", { sign: true })).toBe("+Rp 914.941");
-    expect(formatMoney(-1552145.32, "IDR")).toBe("-Rp 1.552.145");
+    expect(formatMoney(914941.21, "IDR", { sign: true })).toBe("+Rp\u00a0914.941");
+    expect(formatMoney(4984620, "IDR", { sign: true })).toBe("+Rp\u00a04.984.620");
+    expect(formatMoney(-1552145.32, "IDR")).toBe("-Rp\u00a01.552.145");
   });
 });
 

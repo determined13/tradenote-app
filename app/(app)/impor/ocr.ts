@@ -6,6 +6,7 @@
 import { parseMt5OcrText } from "@/lib/import/ocr-text";
 import { extractedTradeSchema } from "@/lib/import/mt5";
 import type { ScreenshotRead } from "@/lib/import/screenshot-cache";
+import type { AccountCurrency } from "@/lib/types/trade";
 
 /**
  * Tesseract expects dark text on a light page. MT5 uses coloured numbers
@@ -39,7 +40,7 @@ async function prepare(file: Blob): Promise<HTMLCanvasElement> {
 }
 
 /** Reads each screenshot with OCR; one result per file, in order. */
-export async function readScreenshotsWithOcr(files: Blob[]): Promise<ScreenshotRead[]> {
+export async function readScreenshotsWithOcr(files: Blob[], currency: AccountCurrency): Promise<ScreenshotRead[]> {
   // Loaded on demand: the OCR engine is several MB and most reads never need it.
   const { createWorker, PSM } = await import("tesseract.js");
   const worker = await createWorker("eng");
@@ -56,7 +57,7 @@ export async function readScreenshotsWithOcr(files: Blob[]): Promise<ScreenshotR
       } catch {
         unreadable = true; // one bad file must not stop the others
       }
-      const parsed = parseMt5OcrText(text);
+      const parsed = parseMt5OcrText(text, currency);
       const trades = parsed.trades.flatMap((t) => {
         const valid = extractedTradeSchema.safeParse(t);
         return valid.success ? [valid.data] : [];
@@ -66,7 +67,7 @@ export async function readScreenshotsWithOcr(files: Blob[]): Promise<ScreenshotR
         trades,
         invalid,
         note: unreadable ? "Ada screenshot yang tidak bisa dibuka sebagai gambar." : null,
-        detected: { number: null, currency: null, broker: null },
+        detected: { number: null, currency, broker: null },
         facts: { kind: "screenshot", invalid, unmatched: 0, unsupported: 0, reportedNet: null },
       });
     }

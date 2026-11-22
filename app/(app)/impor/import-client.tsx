@@ -3,7 +3,9 @@
 import { FileSpreadsheet, ImagePlus, Loader2, ScanText, Trash2, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
-import { formatDateTime, formatNumber, formatSigned, pnlColor } from "@/lib/format";
+import { formatDateTime, formatMoney, formatNumber, pnlColor } from "@/lib/format";
+import { currencyMismatch } from "@/lib/import/sanitize";
+import type { AccountCurrency } from "@/lib/types/trade";
 import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_AI_IMAGES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
@@ -15,6 +17,7 @@ import { extractedTradeSchema, toTradeRows, withImportOccurrences, type Extracte
 import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
 import { ImportQualityCard, type DuplicateState } from "./import-quality";
 import { readScreenshotsWithOcr } from "./ocr";
+import { useScreenshotCurrency } from "./currency-choice";
 
 type Mode = "screenshot" | "broker_report";
 type Picked = { id: string; file: File; url: string };
@@ -33,7 +36,10 @@ export function ImportClient({ userScope }: { userScope: string }) {
   const [trades, setTrades] = useState<ExtractedTrade[] | null>(null);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ tone: "error" | "info"; text: string } | null>(null);
-  const [saved, setSaved] = useState<(Extract<SaveResult, { ok: true }> & { quality: ImportQuality | null }) | null>(null);
+  const [saved, setSaved] = useState<(Extract<SaveResult, { ok: true }> & { quality: ImportQuality | null; currency: AccountCurrency }) | null>(null);
+  // Account currency of the screenshots (picked by the user, remembered in this browser) and of the last read.
+  const [screenshotCurrency, setScreenshotCurrency] = useScreenshotCurrency();
+  const [readCurrency, setReadCurrency] = useState<AccountCurrency | null>(null);
   const [facts, setFacts] = useState<SourceFacts | null>(null);
   // Result of the duplicate check, tied to the rows and account it was made for.
   const [dupCheck, setDupCheck] = useState<{ rows: ImportRow[]; accountId: string; count: number | null } | null>(null);
@@ -65,6 +71,9 @@ export function ImportClient({ userScope }: { userScope: string }) {
   const identifiedTrades = useMemo(() => trades ? withImportOccurrences(trades) : null, [trades]);
   const preview = useMemo(() => (identifiedTrades ? toTradeRows(identifiedTrades, mode) : null), [identifiedTrades, mode]);
   const selectedCount = preview ? preview.rows.filter((r) => !excluded.has(r.import_fingerprint!)).length : 0;
+  // Amounts in the preview use the currency of the account the import goes to.
+  const previewCurrency: AccountCurrency =
+    accountChoice === "new" ? draft.currency : (accounts.find((a) => a.id === accountChoice)?.currency ?? draft.currency);
   const quality = useMemo(
     () => (preview?.rows.length && facts ? importQuality(preview, facts, preview.rows.length - selectedCount) : null),
     [preview, facts, selectedCount],
@@ -170,6 +179,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
         }
         setTrades(result.trades);
         setFacts(result.facts);
+        setReadCurrency(source === "screenshot" ? result.detected.currency : null);
         setAccounts(result.accounts);
         setSuggestion(result.account);
         if (result.account.kind === "existing") {
@@ -232,7 +242,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
           setProgress({ done: Math.min(inserted + updated + duplicates, keep.size), total: keep.size });
         }
         setProgress(null);
-        setSaved({ ok: true, inserted, updated, duplicates, accountId, quality: qualityAtSave });
+        setSaved({ ok: true, inserted, updated, duplicates, accountId, quality: qualityAtSave, currency: previewCurrency });
         setTrades(null);
         setFacts(null);
         setDupCheck(null);
@@ -261,7 +271,12 @@ export function ImportClient({ userScope }: { userScope: string }) {
     const hashes = await Promise.all(selected.map((p) => hashImage(p.file).catch(() => "")));
     const saved = readCache(userScope);
     const cache = fresh ? {} : saved;
-    const cached = selected.map((_, i) => hashes[i] ? cache[hashes[i]] ?? null : null);
+    // A screenshot remembered under another account currency is read again.
+    const currency = screenshotCurrency;
+    const cached = selected.map((_, i) => {
+      const entry = hashes[i] ? cache[hashes[i]] ?? null : null;
+      return entry && entry.detected.currency === currency ? entry : null;
+    });
     const known = cached.map((entry) => entry?.trades ?? null);
     const todo = selected.map((p, i) => ({ p, i, hash: hashes[i] })).filter((x) => !known[x.i]);
 
@@ -276,6 +291,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
       let result: Extract<ReadResult, { ok: true }> | null = null;
       if (!skipAi) {
         const form = new FormData();
+        form.append("accountCurrency", currency);
         let total = 0;
         for (const { p } of group) {
           const image = await shrinkImage(p.file);
@@ -309,13 +325,14 @@ export function ImportClient({ userScope }: { userScope: string }) {
       // OCR reads are not remembered, so the AI gets another chance next time.
       let local: ScreenshotRead[];
       try {
-        local = await readScreenshotsWithOcr(group.map((x) => x.p.file));
+        local = await readScreenshotsWithOcr(group.map((x) => x.p.file), currency);
       } catch {
         return { ok: false, error: "Pembaca OCR lokal gagal dimuat. Cek koneksi internet lalu coba lagi, atau impor file laporan MT5." };
       }
       group.forEach((x, k) => {
         // After "Baca ulang", an earlier AI read of this screenshot still beats OCR.
-        const earlier = x.hash ? saved[x.hash] : undefined;
+        const prior = x.hash ? saved[x.hash] : undefined;
+        const earlier = prior && prior.detected.currency === currency ? prior : undefined;
         known[x.i] = (earlier ?? local[k]).trades;
         reads.push(earlier ?? local[k]);
         if (!earlier) ocrCount++;
@@ -338,6 +355,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
         ocrCount
           ? `${ocrCount === selected.length ? "Semua" : ocrCount} screenshot dibaca dengan OCR lokal (tanpa AI). OCR kurang teliti: cek simbol, lot, harga, waktu dan profit tiap baris sebelum menyimpan.`
           : null,
+        mismatchNote(currencyMismatch(trades, currency)),
       ].filter(Boolean).join(" ") || null,
       detected: metadata.detected,
       account: suggested.account,
@@ -397,7 +415,10 @@ export function ImportClient({ userScope }: { userScope: string }) {
       </div>
 
       {mode === "screenshot" ? (
-        <Dropzone picked={picked} onAdd={addFiles} onRemove={removeFile} disabled={busy} />
+        <div className="flex flex-col gap-3">
+          <CurrencyToggle value={screenshotCurrency} onChange={setScreenshotCurrency} disabled={busy} />
+          <Dropzone picked={picked} onAdd={addFiles} onRemove={removeFile} disabled={busy} />
+        </div>
       ) : (
         <div className="flex flex-col gap-3">
           <ReportFileButton
@@ -467,7 +488,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
             <span className="font-semibold text-profit">{saved.inserted} trade tersimpan.</span>
             {saved.updated > 0 && <span className="text-profit"> {saved.updated} trade diperbarui dari laporan yang lebih lengkap.</span>}
             {saved.duplicates > 0 && <span className="text-muted"> {saved.duplicates} sudah ada sebelumnya, dilewati.</span>}
-            {saved.quality && <span className="text-muted"> {savedQualityText(saved.quality)}</span>}
+            {saved.quality && <span className="text-muted"> {savedQualityText(saved.quality, saved.currency)}</span>}
           </p>
           <Link href={`/?akun=${saved.accountId}`} className="btn-ghost text-sm">
             Lihat dashboard
@@ -482,7 +503,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
               <h2 className="font-semibold">Cek dulu sebelum disimpan</h2>
               <p className="text-sm text-muted">
                 {summary &&
-                  `${summary.count} trade · ${summary.from} – ${summary.to} · P&L ${formatSigned(summary.pnl)}. `}
+                  `${summary.count} trade · ${summary.from} – ${summary.to} · P&L ${formatMoney(summary.pnl, previewCurrency, { sign: true })}. `}
                 Hapus centang untuk trade yang salah baca.
               </p>
             </div>
@@ -500,7 +521,13 @@ export function ImportClient({ userScope }: { userScope: string }) {
             draft={draft}
             onDraft={setDraft}
           />
-          {quality && <ImportQualityCard quality={quality} duplicates={duplicates} screenshot={mode === "screenshot"} />}
+          {readCurrency && readCurrency !== previewCurrency && (
+            <p role="alert" className="border-b border-border bg-warn/10 px-4 py-2 text-sm text-warn">
+              Screenshot dibaca sebagai akun {readCurrency}, tapi akun tujuan memakai {previewCurrency}. Pilih akun {readCurrency}, atau
+              ganti pilihan mata uang di atas lalu baca ulang.
+            </p>
+          )}
+          {quality && <ImportQualityCard quality={quality} duplicates={duplicates} screenshot={mode === "screenshot"} currency={previewCurrency} />}
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead className="text-left text-xs uppercase tracking-wide text-muted">
@@ -547,7 +574,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
                         {formatNumber(row.entry_price, 5)} → {formatNumber(row.exit_price, 5)}
                       </td>
                       <td className={`num px-4 py-2 text-right font-medium ${pnlColor(row.pnl)}`}>
-                        {formatSigned(row.pnl)}
+                        {formatMoney(row.pnl, previewCurrency, { sign: true })}
                       </td>
                     </tr>
                   );
@@ -566,12 +593,49 @@ export function ImportClient({ userScope }: { userScope: string }) {
   );
 }
 
+/** Warns when the profits read do not fit the account currency picked. */
+function mismatchNote(kind: ReturnType<typeof currencyMismatch>): string | null {
+  if (kind === "looks_rupiah") return "Profit per lot terlihat seperti Rupiah. Kalau akun ini akun Rupiah, pilih IDR lalu baca ulang.";
+  if (kind === "looks_not_rupiah") return "Profit per lot terlihat terlalu kecil untuk akun Rupiah. Kalau akun ini akun dolar atau cent, pilih USD/USC lalu baca ulang.";
+  return null;
+}
+
+const CURRENCY_CHOICES = [
+  ["IDR", "IDR · Rupiah"],
+  ["USD", "USD · Dollar"],
+  ["USC", "USC · Cent"],
+] as const;
+
+/** Account currency of the screenshots: decides how amounts such as "150 000" or "150.000" are read. */
+function CurrencyToggle({ value, onChange, disabled }: { value: AccountCurrency; onChange: (c: AccountCurrency) => void; disabled: boolean }) {
+  return (
+    <fieldset className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+      <legend className="sr-only">Mata uang akun di screenshot</legend>
+      <span aria-hidden className="text-muted">Mata uang akun di screenshot:</span>
+      <div className="inline-flex rounded-lg border border-border bg-surface p-1">
+        {CURRENCY_CHOICES.map(([code, label]) => (
+          <button
+            key={code}
+            type="button"
+            disabled={disabled}
+            aria-pressed={value === code}
+            onClick={() => onChange(code)}
+            className={`rounded-md px-3 py-1.5 transition ${value === code ? "bg-surface-2 text-foreground" : "text-muted hover:text-foreground"}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 /** One line about what was left out, for the saved message. */
-function savedQualityText(q: ImportQuality) {
+function savedQualityText(q: ImportQuality, currency: AccountCurrency) {
   const skipped = q.skipped.reduce((s, l) => s + l.count, 0);
   return [
     skipped ? `${skipped} dilewati saat dibaca.` : "",
-    q.total ? (q.total.matches === true ? "Total cocok dengan laporan." : q.total.matches === false ? `Total beda ${formatSigned(q.total.diff)} dari laporan.` : "Total laporan belum bisa dibandingkan karena dasar perhitungannya tidak diketahui.") : "",
+    q.total ? (q.total.matches === true ? "Total cocok dengan laporan." : q.total.matches === false ? `Total beda ${formatMoney(q.total.diff, currency, { sign: true })} dari laporan.` : "Total laporan belum bisa dibandingkan karena dasar perhitungannya tidak diketahui.") : "",
   ]
     .filter(Boolean)
     .join(" ");

@@ -4,7 +4,8 @@ import { sameBrokerName, type DetectedAccount } from "./accounts";
 import { extractedTradeSchema, toTradeRows, type ExtractedTrade } from "./mt5";
 import type { SourceFacts } from "./quality";
 
-const KEY = "tradenote:screenshot-reads:v2";
+// v3: reads carry the account currency the amounts were read in.
+const KEY = "tradenote:screenshot-reads:v3";
 const MAX_ENTRIES = 300;
 export const SCREENSHOT_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
 const HASH = /^[a-f0-9]{64}$/;
@@ -60,6 +61,8 @@ export function readCache(userScope: string, now = Date.now()): Record<string, E
   try {
     // Old shared reads have neither metadata nor a user boundary; never reuse them.
     localStorage.removeItem("tradenote:screenshot-reads:v1");
+    // v2 reads may hold Rupiah amounts cut to hundreds ("150.000" read as 150).
+    localStorage.removeItem(`tradenote:screenshot-reads:v2:${userScope}`);
     const value: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
     const entries: [string, Entry][] = [];

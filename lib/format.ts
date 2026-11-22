@@ -4,9 +4,10 @@ import type { AccountCurrency } from "@/lib/types/trade";
 export const APP_TIME_ZONE = "Asia/Jakarta";
 
 // USD and USC use "." for decimals, the same as MT5. Rupiah uses the
-// Indonesian style without decimals: Rp 914.941.
+// Indonesian currency style without decimals: Rp 914.941 (a no-break space
+// keeps "Rp" and the number on one line).
 const amount = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const rupiah = new Intl.NumberFormat("id-ID", { maximumFractionDigits: 0 });
+const rupiah = new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", minimumFractionDigits: 0, maximumFractionDigits: 0 });
 const rupiahCompact = new Intl.NumberFormat("id-ID", { notation: "compact", maximumFractionDigits: 1 });
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 
@@ -20,7 +21,7 @@ export function formatMoney(
   if (value == null || Number.isNaN(value)) return "–";
   const prefix = signOf(value, sign);
   const abs = Math.abs(value);
-  if (currency === "IDR") return `${prefix}Rp ${rupiah.format(abs)}`;
+  if (currency === "IDR") return `${prefix}${rupiah.format(abs)}`;
   if (currency === "USC") return `${prefix}${amount.format(abs)} USC`;
   return `${prefix}$${amount.format(abs)}`;
 }

@@ -5,7 +5,7 @@ import { hashImage, mergeScreenshotReads, readCache, SCREENSHOT_CACHE_TTL, split
 const USER = "00000000-0000-4000-8000-000000000001";
 const OTHER_USER = "00000000-0000-4000-8000-000000000002";
 const HASH = "a".repeat(64);
-const CACHE_KEY = `tradenote:screenshot-reads:v2:${USER}`;
+const CACHE_KEY = `tradenote:screenshot-reads:v3:${USER}`;
 
 const trade = (image: number | null, profit = 1) =>
   extractedTradeSchema.parse({

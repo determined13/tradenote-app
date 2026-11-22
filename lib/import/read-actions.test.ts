@@ -58,9 +58,18 @@ describe("screenshot read failures", () => {
     expect(result.error).toMatch(/layanan/i);
     expect(result.error).toMatch(/MT5/i);
     expect(result.error).not.toMatch(/lebih jelas/i);
-    expect(mocks.extractFromScreenshots).toHaveBeenCalledWith([
-      { mimeType: "image/png", base64: Buffer.from("fake screenshot").toString("base64") },
-    ]);
+    expect(mocks.extractFromScreenshots).toHaveBeenCalledWith(
+      [{ mimeType: "image/png", base64: Buffer.from("fake screenshot").toString("base64") }],
+      null,
+    );
+  });
+
+  it("passes the account currency picked in the upload screen to the reader", async () => {
+    mocks.extractFromScreenshots.mockRejectedValueOnce(new Error("stop after the call"));
+    const form = screenshotForm();
+    form.append("accountCurrency", "IDR");
+    await bacaScreenshot(form);
+    expect(mocks.extractFromScreenshots).toHaveBeenCalledWith(expect.any(Array), "IDR");
   });
 
   it("falls back to OCR when no API key is configured", async () => {

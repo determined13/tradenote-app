@@ -130,6 +130,8 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
     if (file.size > MAX_IMAGE_BYTES) return { ok: false, error: `${file.name} terlalu besar (maks 4 MB).` };
   }
 
+  const picked = toAccountCurrency(String(formData.get("accountCurrency") ?? ""));
+
   let result: ExtractResult;
   try {
     const images = await Promise.all(
@@ -138,7 +140,7 @@ export async function bacaScreenshot(formData: FormData): Promise<ReadResult> {
         base64: Buffer.from(await file.arrayBuffer()).toString("base64"),
       })),
     );
-    result = await extractFromScreenshots(images);
+    result = await extractFromScreenshots(images, picked);
   } catch (error) {
     console.error("Screenshot extraction failed", error);
     return aiError(error);
