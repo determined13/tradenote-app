@@ -90,3 +90,46 @@ export function mt5HtmlReportText(html: string): string {
   const other = preferred === all ? visible : all;
   return preferred.trades > 0 || other.trades <= 0 ? preferred.text : other.text;
 }
+
+/** What an MT5 phone "Reports" file holds: account totals, with no list of trades. */
+export type Mt5SummaryReport = {
+  account: string | null;
+  currency: string | null;
+  broker: string | null;
+  /** Closed trades counted in the report. */
+  trades: number | null;
+  /** Net result over the report period, in the account currency. */
+  net: number | null;
+};
+
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/**
+ * The MT5 phone app exports "Reports" as an .html (or PDF) dashboard: a page
+ * script with `window.__report = {...}` holding daily, monthly and per-symbol
+ * totals, but no trade-by-trade rows. Recognising it lets the import screen
+ * explain what the file is instead of a generic "not a report" message.
+ */
+export function readMt5SummaryReport(html: string): Mt5SummaryReport | null {
+  const match = html.match(/window\.__report\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/);
+  if (!match) return null;
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || !("account" in data)) return null;
+  const account = (data.account ?? {}) as Record<string, unknown>;
+  const totals = (data.longShortTotal ?? {}) as Record<string, unknown>;
+  const long = num(totals.long);
+  const short = num(totals.short);
+  const balanceTable = ((data.balance as Record<string, unknown> | undefined)?.table ?? {}) as Record<string, unknown>;
+  return {
+    account: account.account != null ? String(account.account).replace(/\D/g, "") || null : null,
+    currency: typeof account.currency === "string" ? account.currency.toUpperCase() : null,
+    broker: typeof account.broker === "string" ? account.broker : null,
+    trades: long != null && short != null ? long + short : null,
+    net: num(balanceTable.total),
+  };
+}

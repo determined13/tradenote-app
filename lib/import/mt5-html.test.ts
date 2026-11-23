@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { extractedTradeSchema, toTradeRows } from "./mt5";
-import { htmlTableRows, mt5HtmlReportText, parseMt5HtmlReport } from "./mt5-html";
+import { htmlTableRows, mt5HtmlReportText, parseMt5HtmlReport, readMt5SummaryReport } from "./mt5-html";
 import { parseStatement } from "./statement";
 
 const head = (cells: string[]) => `<tr>${cells.map((c) => `<td nowrap>${c}</td>`).join("")}</tr>`;
@@ -92,5 +92,29 @@ describe("parseMt5HtmlReport", () => {
     const order = "<tr><td>2026.11.20 09:00:00</td><td>9001</td><td>XAUUSD</td><td>buy</td><td>0.01</td><td>2650.50</td><td></td><td></td><td>2026.11.20 09:00:00</td><td>filled</td><td></td><td>x</td><td class='hidden'>h</td></tr>";
     const html = `<table><tr><td colspan=13>Positions</td></tr>${header}${position}${position.replace("1001", "1002")}<tr><td colspan=13>Orders</td></tr>${order.repeat(5)}</table>`;
     expect(parseStatement(mt5HtmlReportText(html))?.trades.map((t) => t.profit)).toEqual([10, 10]);
+  });
+});
+
+describe("readMt5SummaryReport", () => {
+  // Shaped like the MT5 phone app's "Reports" export: a page script with totals only.
+  const page = (report: object) =>
+    `<!DOCTYPE html><html><head><title>Reports</title></head><body><div id="app"></div>
+     <script type="text/javascript">window.__report = ${JSON.stringify(report)};</script>
+     <script type="module">function t(){}</script></body></html>`;
+
+  it("recognises the phone summary and reads its account and totals", () => {
+    const html = page({
+      account: { name: "Test", currency: "USD", type: "real", broker: "Example Markets Ltd.", account: 5566778, digits: 2 },
+      balance: { table: { years: [], total: -1818.73 } },
+      longShortTotal: { long: 239, short: 379 },
+    });
+    expect(readMt5SummaryReport(html)).toEqual({ account: "5566778", currency: "USD", broker: "Example Markets Ltd.", trades: 618, net: -1818.73 });
+    // It holds no trade rows, so the statement reader finds nothing.
+    expect(parseStatement(mt5HtmlReportText(html))).toBeNull();
+  });
+
+  it("ignores ordinary reports and broken scripts", () => {
+    expect(readMt5SummaryReport("<table><tr><td>Positions</td></tr></table>")).toBeNull();
+    expect(readMt5SummaryReport("<script>window.__report = {broken</script>")).toBeNull();
   });
 });

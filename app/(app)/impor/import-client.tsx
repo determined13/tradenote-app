@@ -9,7 +9,7 @@ import type { AccountCurrency } from "@/lib/types/trade";
 import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_AI_IMAGES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
-import { mt5HtmlReportText } from "@/lib/import/mt5-html";
+import { mt5HtmlReportText, readMt5SummaryReport, type Mt5SummaryReport } from "@/lib/import/mt5-html";
 import { factsFromStatement, importQuality, type ImportQuality, type SourceFacts } from "@/lib/import/quality";
 import { canCacheScreenshotRead, hashImage, mergeScreenshotReads, readCache, splitByImage, writeCache, type ScreenshotRead } from "@/lib/import/screenshot-cache";
 import { buildSaveBatches } from "@/lib/import/save-batches";
@@ -410,7 +410,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
       <div className="inline-flex w-fit rounded-lg border border-border bg-surface p-1 text-sm">
         {(
           [
-            ["broker_report", "Laporan MT5 (.html)"],
+            ["broker_report", "Laporan MT5"],
             ["screenshot", "Screenshot MT5 HP"],
           ] as const
         ).map(([value, label]) => (
@@ -667,21 +667,38 @@ function savedQualityText(q: ImportQuality, currency: AccountCurrency) {
     .join(" ");
 }
 
-/** How to get the MT5 History report as an .html file. */
+/** Explains the MT5 phone summary report and where to get trade-by-trade data instead. */
+function summaryMessage(r: Mt5SummaryReport): string {
+  const facts = [
+    r.account ? `akun ${r.account}` : null,
+    r.currency,
+    r.trades != null ? `${r.trades} trade` : null,
+    r.net != null ? `net ${r.net.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : null,
+  ].filter(Boolean).join(", ");
+  return (
+    `File ini laporan ringkasan dari menu Reports di MT5 HP${facts ? ` (${facts})` : ""}. Isinya hanya total per hari, per bulan dan per simbol, ` +
+    "tanpa daftar trade satu per satu, jadi tidak bisa dipakai untuk jurnal dan deteksi revenge/FOMO. " +
+    "Pakai salah satu ini: laporan History dari MT5 PC (klik kanan tab History → Report → HTML atau Excel), " +
+    "email laporan harian dari broker (paste di kotak teks), atau screenshot tab History di MT5 HP."
+  );
+}
+
+/** Where to get a trade-by-trade MT5 report. The phone app's "Reports" menu only gives totals. */
 function ExportSteps() {
   return (
     <ol className="list-decimal space-y-1 rounded-lg border border-border bg-surface-2/40 py-3 pl-8 pr-4 text-sm text-muted marker:text-foreground">
       <li>
-        Di <span className="text-foreground">MT5 HP</span>, buka <span className="text-foreground">History</span>, lalu pilih{" "}
-        <span className="text-foreground">Report / Laporan</span> dan atur periodenya. Di MT5 PC: klik kanan tab History → Report → HTML.
+        Di <span className="text-foreground">MT5 PC</span>, buka tab <span className="text-foreground">History</span>, pilih periode, lalu klik
+        kanan → <span className="text-foreground">Report</span> → <span className="text-foreground">HTML</span> (atau Excel).
       </li>
+      <li>Upload file itu di sini. Dibaca langsung di perangkatmu, tanpa AI dan tanpa kuota; mata uang akun terdeteksi otomatis.</li>
       <li>
-        Simpan atau bagikan laporan sebagai file <span className="text-foreground">.html</span> (misalnya ke Files atau Google Drive).
+        Hanya punya HP? Paste <span className="text-foreground">email laporan harian broker</span> di kotak teks di bawah, atau pakai tab
+        Screenshot.
       </li>
-      <li>
-        Upload file itu di sini. Dibaca langsung di perangkatmu, tanpa AI dan tanpa kuota; mata uang akun terdeteksi otomatis.
+      <li className="-ml-4 list-none text-xs">
+        Menu Reports di MT5 HP hanya berisi ringkasan (total per hari dan per simbol), bukan daftar trade, jadi tidak bisa diimpor.
       </li>
-      <li className="list-none -ml-4 text-xs">Nama menu bisa sedikit berbeda tergantung versi MT5 dan broker.</li>
     </ol>
   );
 }
@@ -718,16 +735,20 @@ function ReportFileButton({
     onLoadingChange(true);
     try {
       let text: string;
+      let raw = "";
       if (kind === "xlsx") {
         const { default: readXlsxFile } = await import("read-excel-file/browser");
         const fixed = fixXlsxEncoding(new Uint8Array(await file.arrayBuffer()));
         const sheets = await readXlsxFile(new Blob([fixed as BlobPart]));
         text = sheets.map((sheet) => rowsToText(sheet.data as Cell[][])).join("\n\n");
       } else {
-        const raw = decodeText(new Uint8Array(await file.arrayBuffer()));
+        raw = decodeText(new Uint8Array(await file.arrayBuffer()));
         text = kind === "html" ? mt5HtmlReportText(raw) : kind === "csv" ? rowsToText(csvToRows(raw)) : raw;
       }
       if (fileRequest.current !== current) return;
+      // The MT5 phone "Reports" export: totals only, no trades to import.
+      const summary = kind === "html" && !parseStatement(text) ? readMt5SummaryReport(raw) : null;
+      if (summary) return onError(summaryMessage(summary));
       if (text.trim().length < 20) return onError("File kosong atau tidak berisi tabel trade.");
       onText(text, file.name);
     } catch (error) {
@@ -752,8 +773,8 @@ function ReportFileButton({
       >
         {loading ? <Loader2 className="size-5 animate-spin text-muted" /> : <FileSpreadsheet className="size-5 text-muted" />}
         <span>
-          <span className="font-medium">Upload laporan MT5 (.html)</span>
-          <span className="text-muted"> · juga XLSX atau CSV dari MT5 PC</span>
+          <span className="font-medium">Upload laporan History MT5</span>
+          <span className="text-muted"> · HTML, XLSX atau CSV</span>
         </span>
       </button>
       <input
