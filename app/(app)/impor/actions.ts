@@ -237,6 +237,10 @@ const saveInput = z.object({
   trades: z.array(extractedTradeSchema).max(2000),
   /** Fingerprints of the rows the user kept in the preview. */
   include: z.array(z.string()).max(2000),
+  /** New trades that should overwrite the one saved trade they clash with (named by id). */
+  replace: z.array(z.object({ fingerprint: z.string().max(300), oldId: z.uuid() })).max(2000).default([]),
+  /** Saved trades the user chose to keep (they skipped a clash naming them). */
+  keep: z.array(z.uuid()).max(10000).default([]),
   /** An existing account, or a new one to create. */
   account: z.union([
     z.object({ id: z.uuid() }),
@@ -251,9 +255,50 @@ const saveInput = z.object({
   ]),
 });
 
+/** The numbers of one trade, as the conflict panel shows them. */
+export type TradeBrief = {
+  id: string | null;
+  source: string | null;
+  symbol: string;
+  direction: string;
+  quantity: number;
+  entry_price: number;
+  exit_price: number | null;
+  pnl: number | null;
+  opened_at: string | null;
+  closed_at: string | null;
+};
+
+/** A new trade that clashes with saved trades; the user picks replace or skip. */
+export type SaveConflict = {
+  fingerprint: string;
+  reason: string;
+  /** `target` may be overwritten with the new reading. */
+  replaceable: boolean;
+  incoming: TradeBrief;
+  /** Saved trades it clashes with. */
+  old: TradeBrief[];
+  /** The one saved trade that is clearly the same trade, when there is one. */
+  target: TradeBrief | null;
+};
+
 export type SaveResult =
-  | { ok: true; inserted: number; updated: number; duplicates: number; accountId: string }
-  | { ok: false; error: string };
+  | { ok: true; inserted: number; updated: number; duplicates: number; replaced: number; accountId: string }
+  | { ok: false; error: string; conflicts?: SaveConflict[]; accountId?: string };
+
+const brief = (t: { id?: string | null; source?: string | null; symbol: string; direction: string; quantity: number; entry_price: number;
+  exit_price?: number | null; pnl?: number | null; opened_at?: string | null; closed_at?: string | null }): TradeBrief => ({
+  id: t.id ?? null,
+  source: t.source ?? null,
+  symbol: t.symbol,
+  direction: t.direction,
+  quantity: t.quantity,
+  entry_price: t.entry_price,
+  exit_price: t.exit_price ?? null,
+  pnl: t.pnl ?? null,
+  opened_at: t.opened_at ?? null,
+  closed_at: t.closed_at ?? null,
+});
 
 export async function simpanImpor(input: z.input<typeof saveInput>): Promise<SaveResult> {
   const { supabase } = await requireUser();
@@ -284,9 +329,26 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
     }
     let plan;
     try {
-      plan = planTradeImport(parsed.data.trades, parsed.data.source, parsed.data.include, existing);
+      plan = planTradeImport(parsed.data.trades, parsed.data.source, parsed.data.include, existing, {
+        replace: new Map(parsed.data.replace.map((r) => [r.fingerprint, r.oldId])),
+        keep: new Set(parsed.data.keep),
+      });
     } catch (error) {
-      if (error instanceof ImportConflictError) return { ok: false, error: error.message };
+      if (error instanceof ImportConflictError) {
+        return {
+          ok: false,
+          error: error.message,
+          accountId,
+          conflicts: error.conflicts.map((c) => ({
+            fingerprint: c.fingerprint,
+            reason: c.reason,
+            replaceable: c.replaceable,
+            incoming: brief(c.incoming),
+            old: c.old.map(brief),
+            target: c.target ? brief(c.target) : null,
+          })),
+        };
+      }
       console.error("Import reconciliation failed", error);
       return { ok: false, error: "Data impor tidak bisa dicocokkan dengan riwayat. Tidak ada data batch ini yang diubah." };
     }
@@ -307,7 +369,7 @@ export async function simpanImpor(input: z.input<typeof saveInput>): Promise<Sav
     }
     if (!error) {
       revalidatePath("/", "layout");
-      return { ok: true, inserted: plan.inserted, updated: plan.updated, duplicates: plan.duplicates, accountId };
+      return { ok: true, inserted: plan.inserted, updated: plan.updated, duplicates: plan.duplicates, replaced: plan.replaced, accountId };
     }
     if (["40001", "40P01", "23505"].includes(error.code) && attempt === 0) continue;
     console.error("Saving reconciled imports failed", error);

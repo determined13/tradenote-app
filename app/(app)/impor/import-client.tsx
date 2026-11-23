@@ -15,7 +15,8 @@ import { canCacheScreenshotRead, hashImage, mergeScreenshotReads, readCache, spl
 import { buildSaveBatches } from "@/lib/import/save-batches";
 import { parseStatement } from "@/lib/import/statement";
 import { extractedTradeSchema, toTradeRows, withImportOccurrences, type ExtractedTrade, type ImportRow } from "@/lib/import/mt5";
-import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveResult } from "./actions";
+import { bacaLaporan, bacaScreenshot, hitungDuplikat, sarankanAkun, simpanImpor, type ReadResult, type SaveConflict, type SaveResult } from "./actions";
+import { ConflictPanel, defaultChoice, type ConflictChoice } from "./conflict-panel";
 import { ImportQualityCard, type DuplicateState } from "./import-quality";
 import { readScreenshotsWithOcr } from "./ocr";
 import { useScreenshotCurrency } from "./currency-choice";
@@ -25,6 +26,10 @@ type Picked = { id: string; file: File; url: string };
 
 const dayFormat = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Jakarta" });
 const formatDay = (iso: string | undefined) => (iso ? dayFormat.format(new Date(iso)) : "–");
+
+/** Trades saved by earlier attempts of one import, and the account they went to. */
+type SavedTotals = { accountId: string | null; inserted: number; updated: number; replaced: number };
+const NO_TOTALS: SavedTotals = { accountId: null, inserted: 0, updated: 0, replaced: 0 };
 
 /** Rows shown in the preview table; the rest are saved too. */
 const PREVIEW_LIMIT = 300;
@@ -42,6 +47,15 @@ export function ImportClient({ userScope }: { userScope: string }) {
   // Account currency of the screenshots (picked by the user, remembered in this browser) and of the last read.
   const [screenshotCurrency, setScreenshotCurrency] = useScreenshotCurrency();
   const [readCurrency, setReadCurrency] = useState<AccountCurrency | null>(null);
+  // New trades that clash with saved ones, and what the user wants for each (replace or skip).
+  // `partial`: some trades of this import were already saved before the clash.
+  const [conflicts, setConflicts] = useState<{ list: SaveConflict[]; accountId?: string; partial: boolean } | null>(null);
+  const [choices, setChoices] = useState<Record<string, ConflictChoice>>({});
+  // While clashes are being resolved: the overwrites the user approved (new trade -> saved trade id)
+  // and the clashes they skipped (new trade -> saved trade ids to keep), across every round.
+  const session = useRef({ approved: new Map<string, string>(), skips: new Map<string, string[]>() });
+  // Trades saved by earlier attempts of this import (a clash stops an attempt part-way), and where.
+  const totals = useRef<SavedTotals>(NO_TOTALS);
   const [facts, setFacts] = useState<SourceFacts | null>(null);
   // Result of the duplicate check, tied to the rows and account it was made for.
   const [dupCheck, setDupCheck] = useState<{ rows: ImportRow[]; accountId: string; count: number | null } | null>(null);
@@ -139,6 +153,15 @@ export function ImportClient({ userScope }: { userScope: string }) {
     setFromMemory(0);
     setDupCheck(null);
     setProgress(null);
+    endSession();
+    totals.current = NO_TOTALS;
+  }
+
+  /** Closes the clash panel and forgets its choices. */
+  function endSession() {
+    setConflicts(null);
+    setChoices({});
+    session.current = { approved: new Map(), skips: new Map() };
   }
 
   function addFiles(files: FileList | File[]) {
@@ -207,9 +230,26 @@ export function ImportClient({ userScope }: { userScope: string }) {
     });
   }
 
-  function save() {
+  /**
+   * `resolution`: after a clash with saved trades, which new trades overwrite
+   * which saved trade (by id), which new trades are skipped, which saved trades
+   * must be kept, and the account the first attempt used.
+   */
+  function save(resolution?: {
+    replace: ReadonlyMap<string, string>;
+    skip: ReadonlySet<string>;
+    keepIds: ReadonlySet<string>;
+    accountId?: string;
+  }) {
     if (!identifiedTrades || !preview || busy || saveLock.current) return;
-    const keep = new Set(preview.rows.map((r) => r.import_fingerprint!).filter((f) => !excluded.has(f)));
+    // Skipped clashes are left out of this save only; the table's ticks stay as the user set them.
+    const skipped = new Set([...excluded, ...(resolution?.skip ?? [])]);
+    const keep = new Set(preview.rows.map((r) => r.import_fingerprint!).filter((f) => !skipped.has(f)));
+    if (keep.size === 0) {
+      endSession();
+      setMessage({ tone: "info", text: "Semua trade yang bentrok dilewati, jadi tidak ada yang disimpan. Trade lama tetap dipakai." });
+      return;
+    }
     const prepared = buildSaveBatches(identifiedTrades, mode, keep);
     if (!prepared.ok) {
       setMessage({ tone: "error", text: prepared.error });
@@ -217,21 +257,63 @@ export function ImportClient({ userScope }: { userScope: string }) {
     }
     saveLock.current = true;
     const current = revision.current;
-    const qualityAtSave = quality;
+    // The saved card describes what was saved, so skipped clashes count as left out.
+    const qualityAtSave = preview.rows.length && facts ? importQuality(preview, facts, preview.rows.length - keep.size) : quality;
+    // Counts carried from earlier attempts only apply to the same destination account.
+    const destination = resolution?.accountId ?? (accountChoice === "new" ? null : accountChoice);
+    const earlier = totals.current.accountId && totals.current.accountId === destination ? { ...totals.current } : NO_TOTALS;
     startSaving(async () => {
-      let account: { id: string } | { new: NewAccountDraft } = accountChoice === "new" ? { new: draft } : { id: accountChoice };
+      let account: { id: string } | { new: NewAccountDraft } = resolution?.accountId
+        ? { id: resolution.accountId }
+        : accountChoice === "new" ? { new: draft } : { id: accountChoice };
       let inserted = 0;
       let duplicates = 0;
       let updated = 0;
+      let replaced = 0;
       let accountId = "";
       try {
         setProgress({ done: 0, total: keep.size });
         for (const batch of prepared.batches) {
           if (revision.current !== current) return;
-          const result = await simpanImpor({ source: mode, trades: batch.trades, include: batch.include, account });
+          const replace = resolution
+            ? batch.include.flatMap((fingerprint) => {
+                const oldId = resolution.replace.get(fingerprint);
+                return oldId ? [{ fingerprint, oldId }] : [];
+              })
+            : [];
+          const result = await simpanImpor({
+            source: mode, trades: batch.trades, include: batch.include, account, replace, keep: [...(resolution?.keepIds ?? [])],
+          });
           if (revision.current !== current) return;
-          if (!result.ok) {
+          if (!result.ok && result.conflicts?.some((c) => c.old.length > 0)) {
+            // Show the clashes with saved trades, with a choice for each, instead of a dead end.
+            totals.current = {
+              accountId: result.accountId ?? (accountId || earlier.accountId || destination || null),
+              inserted: earlier.inserted + inserted, updated: earlier.updated + updated, replaced: earlier.replaced + replaced,
+            };
+            const partial = totals.current.inserted + totals.current.updated > 0;
+            const list = result.conflicts;
             setProgress(null);
+            setConflicts({ list, accountId: result.accountId, partial });
+            // Keep earlier choices; new clashes get the suggested one; a clash that cannot be replaced is skipped.
+            setChoices((previous) => {
+              const next = { ...previous };
+              list.forEach((c, index) => {
+                if (!c.replaceable) next[c.fingerprint] = "skip";
+                else if (!(c.fingerprint in next)) next[c.fingerprint] = defaultChoice(c, mode, index);
+              });
+              return next;
+            });
+            setMessage(partial ? { tone: "info", text: `${totals.current.inserted + totals.current.updated} trade sudah tersimpan; sisanya menunggu pilihanmu di bawah.` } : null);
+            return;
+          }
+          if (!result.ok) {
+            totals.current = {
+              accountId: result.accountId ?? (accountId || earlier.accountId || destination || null),
+              inserted: earlier.inserted + inserted, updated: earlier.updated + updated, replaced: earlier.replaced + replaced,
+            };
+            setProgress(null);
+            endSession();
             setMessage({
               tone: "error",
               text: inserted + updated ? `${result.error} ${inserted + updated} trade sudah tersimpan atau diperbarui sebelum gagal; impor ulang aman (tidak dobel).` : result.error,
@@ -244,10 +326,23 @@ export function ImportClient({ userScope }: { userScope: string }) {
           inserted += result.inserted;
           duplicates += result.duplicates;
           updated += result.updated;
+          replaced += result.replaced;
           setProgress({ done: Math.min(inserted + updated + duplicates, keep.size), total: keep.size });
         }
         setProgress(null);
-        setSaved({ ok: true, inserted, updated, duplicates, accountId, quality: qualityAtSave, currency: previewCurrency });
+        // Trades saved by an earlier attempt come back as duplicates now: count them as saved, not as duplicates.
+        setSaved({
+          ok: true,
+          inserted: earlier.inserted + inserted,
+          updated: earlier.updated + updated,
+          replaced: earlier.replaced + replaced,
+          duplicates: Math.max(0, duplicates - earlier.inserted - earlier.updated),
+          accountId,
+          quality: qualityAtSave,
+          currency: previewCurrency,
+        });
+        totals.current = NO_TOTALS;
+        endSession();
         setTrades(null);
         setFacts(null);
         setDupCheck(null);
@@ -258,6 +353,12 @@ export function ImportClient({ userScope }: { userScope: string }) {
         setReportFile(null);
         setMessage(null);
       } catch {
+        totals.current = {
+          accountId: accountId || earlier.accountId || destination || null,
+          inserted: earlier.inserted + inserted, updated: earlier.updated + updated, replaced: earlier.replaced + replaced,
+        };
+        // If the clash panel is still open, it must no longer say nothing was changed.
+        if (totals.current.inserted + totals.current.updated > 0) setConflicts((c) => c && { ...c, partial: true });
         if (revision.current === current) setMessage({ tone: "error", text: `${inserted + updated ? `${inserted + updated} trade sudah tersimpan atau diperbarui. ` : ""}Penyimpanan terputus. Coba simpan lagi; trade yang sudah ada tidak digandakan.` });
       } finally {
         saveLock.current = false;
@@ -511,7 +612,12 @@ export function ImportClient({ userScope }: { userScope: string }) {
         <div role="status" className="card flex flex-wrap items-center justify-between gap-3 border-profit/30 p-4">
           <p className="text-sm">
             <span className="font-semibold text-profit">{saved.inserted} trade tersimpan.</span>
-            {saved.updated > 0 && <span className="text-profit"> {saved.updated} trade diperbarui dari laporan yang lebih lengkap.</span>}
+            {saved.replaced > 0 && (
+              <span className="text-muted"> {saved.replaced} trade lama diperbarui dengan hasil baca baru (versi lamanya tersimpan di arsip impor).</span>
+            )}
+            {saved.updated - saved.replaced > 0 && (
+              <span className="text-profit"> {saved.updated - saved.replaced} trade diperbarui dari laporan yang lebih lengkap.</span>
+            )}
             {saved.duplicates > 0 && <span className="text-muted"> {saved.duplicates} sudah ada sebelumnya, dilewati.</span>}
             {saved.quality && <span className="text-muted"> {savedQualityText(saved.quality, saved.currency)}</span>}
           </p>
@@ -532,13 +638,53 @@ export function ImportClient({ userScope }: { userScope: string }) {
                 Hapus centang untuk trade yang salah baca.
               </p>
             </div>
-            <button type="button" onClick={save} disabled={busy || selectedCount === 0} className="btn-primary">
+            <button type="button" onClick={() => save()} disabled={busy || selectedCount === 0 || conflicts != null} className="btn-primary">
               {saving && <Loader2 className="size-4 animate-spin" />}
               {progress ? `Menyimpan ${progress.done} / ${progress.total}…` : `Simpan ${selectedCount} trade`}
             </button>
           </header>
+          {conflicts && (
+            <ConflictPanel
+              conflicts={conflicts.list}
+              choices={choices}
+              currency={previewCurrency}
+              busy={busy}
+              partial={conflicts.partial}
+              onChoice={(fingerprint, choice) => setChoices((current) => ({ ...current, [fingerprint]: choice }))}
+              onAll={(choice) =>
+                setChoices((current) => ({
+                  ...current,
+                  ...Object.fromEntries(conflicts.list.map((c) => [c.fingerprint, c.replaceable ? choice : "skip"])),
+                }))
+              }
+              onCancel={() => {
+                const savedBefore = totals.current.inserted + totals.current.updated;
+                endSession();
+                setMessage(savedBefore
+                  ? { tone: "info", text: `${savedBefore} trade dari impor ini sudah tersimpan ke akun tujuan tadi; sisanya belum disimpan.` }
+                  : null);
+              }}
+              onSubmit={() => {
+                // Record this round's choices in the session: an approval names the clash's own target;
+                // a skip keeps every saved trade listed under it.
+                const { approved, skips } = session.current;
+                for (const c of conflicts.list) {
+                  if (c.replaceable && c.target?.id && choices[c.fingerprint] === "replace") {
+                    approved.set(c.fingerprint, c.target.id);
+                    skips.delete(c.fingerprint);
+                  } else {
+                    approved.delete(c.fingerprint);
+                    skips.set(c.fingerprint, c.old.flatMap((o) => (o.id ? [o.id] : [])));
+                  }
+                }
+                const targets = new Set(approved.values());
+                const keepIds = new Set([...skips.values()].flat().filter((id) => !targets.has(id)));
+                save({ replace: new Map(approved), skip: new Set(skips.keys()), keepIds, accountId: conflicts.accountId });
+              }}
+            />
+          )}
           <AccountPicker
-            disabled={busy}
+            disabled={busy || conflicts != null}
             accounts={accounts}
             suggestion={suggestion}
             choice={accountChoice}
@@ -576,7 +722,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
                       <td className="px-4 py-2">
                         <input
                           type="checkbox"
-                          disabled={busy}
+                          disabled={busy || conflicts != null}
                           checked={on}
                           aria-label={`Simpan ${row.symbol} ${formatDateTime(row.closed_at)}`}
                           onChange={() =>
