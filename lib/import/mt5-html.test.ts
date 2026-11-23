@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { extractedTradeSchema, toTradeRows } from "./mt5";
-import { htmlTableRows, parseMt5HtmlReport } from "./mt5-html";
+import { htmlTableRows, mt5HtmlReportText, parseMt5HtmlReport } from "./mt5-html";
+import { parseStatement } from "./statement";
 
 const head = (cells: string[]) => `<tr>${cells.map((c) => `<td nowrap>${c}</td>`).join("")}</tr>`;
 const POSITION_HEADER = head(["Time", "Position", "Symbol", "Type", "Volume", "Price", "S / L", "T / P", "Time", "Price", "Commission", "Swap", "Profit"]);
@@ -75,5 +76,21 @@ describe("parseMt5HtmlReport", () => {
     const html = "<table><tr><td>a</td><td class='hidden'>b</td><td style='display: none'>c</td><td hidden>d</td></tr></table>";
     expect(htmlTableRows(html)).toEqual([["a"]]);
     expect(htmlTableRows(html, { skipHidden: false })).toEqual([["a", "b", "c", "d"]]);
+  });
+
+  it("falls back to every cell when hiding cells would break the table", () => {
+    // The header hides "Commission", the rows do not: dropping hidden cells would shift Profit.
+    const header = "<tr><td>Time</td><td>Position</td><td>Symbol</td><td>Type</td><td>Volume</td><td>Price</td><td>S / L</td><td>T / P</td><td>Time</td><td>Price</td><td class='hidden'>Commission</td><td>Swap</td><td>Profit</td></tr>";
+    const data = "<tr><td>2026.11.20 09:00:00</td><td>1001</td><td>XAUUSD</td><td>buy</td><td>0.01</td><td>2650.50</td><td></td><td></td><td>2026.11.20 09:30:00</td><td>2660.50</td><td>-0.50</td><td>0</td><td>10.00</td></tr>";
+    const text = mt5HtmlReportText(`<table><tr><td>Positions</td></tr>${header}${data}</table>`);
+    expect(parseStatement(text)?.trades[0]).toMatchObject({ profit: 10, commission: -0.5 });
+  });
+
+  it("does not let Orders rows decide which version of the table is read", () => {
+    const header = "<tr><td>Time</td><td>Position</td><td>Symbol</td><td>Type</td><td>Volume</td><td>Price</td><td>S / L</td><td>T / P</td><td>Time</td><td>Price</td><td>Commission</td><td>Swap</td><td>Profit</td></tr>";
+    const position = "<tr><td>2026.11.20 09:00:00</td><td>1001</td><td>XAUUSD</td><td>buy</td><td>0.01</td><td>2650.50</td><td></td><td></td><td>2026.11.20 09:30:00</td><td>2660.50</td><td>0</td><td>0</td><td class='hidden'>-99.00</td><td>10.00</td></tr>";
+    const order = "<tr><td>2026.11.20 09:00:00</td><td>9001</td><td>XAUUSD</td><td>buy</td><td>0.01</td><td>2650.50</td><td></td><td></td><td>2026.11.20 09:00:00</td><td>filled</td><td></td><td>x</td><td class='hidden'>h</td></tr>";
+    const html = `<table><tr><td colspan=13>Positions</td></tr>${header}${position}${position.replace("1001", "1002")}<tr><td colspan=13>Orders</td></tr>${order.repeat(5)}</table>`;
+    expect(parseStatement(mt5HtmlReportText(html))?.trades.map((t) => t.profit)).toEqual([10, 10]);
   });
 });

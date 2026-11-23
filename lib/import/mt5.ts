@@ -89,9 +89,15 @@ export function parseMt5Time(value: string | null): string | null {
 }
 
 /** US Treasury and other government bond symbols, and the main Treasury ETFs. */
-const BONDS = /^(US|UST|T)(0?2|0?5|10|20|30)Y(R)?$|^(TNOTE|TBOND|USTBOND|USTNOTE|UST|BUND|BOBL|SCHATZ|GILT|BTP|OAT|JGB|IDGB)$|BOND|^(TLT|IEF|SHY|IEI|TLH|GOVT|BND|AGG|SGOV|BIL|VGIT|VGLT|SCHO|SCHR)$/;
-/** Index and commodity tickers that look like stock tickers. */
-const NOT_STOCKS = /^(DXY|USDX|VIX|OIL|GAS|NGAS|COPPER|COCOA|COFFEE|SUGAR|CORN|WHEAT|SOYBEAN|COTTON)$/;
+const BONDS = /^(US|UST|T)(0?2|0?5|10|20|30)Y(R)?$|^(TNOTE|TBOND|USTBOND|USTNOTE|UST|BUND|EUBUND|BOBL|SCHATZ|GILT|UKGILT|BTP|OAT|JGB|IDGB)$|^(TLT|IEF|SHY|IEI|TLH|GOVT|BND|AGG|SGOV|BIL|VGIT|VGLT|SCHO|SCHR)$/;
+/** Index CFD names that are short like stock tickers, or that the substring rule below misses. */
+const INDEX_NAMES = /^(NAS|NASDAQ|NASUSD|NDX|DJI|DJIA|DJUSD|DJ\d+|DJI\d+|SPX|SPX\d+|DAX|FTSE|CAC|CAC40|IBEX|IBEX35|SMI|SMI20|AEX|HSI|NIFTY|NIFTY50|FCHI|SPI|SPI200|TWN|STI|KOSPI|CN50|CHINA50|FRA40|EU50|ESP35|SWI20|NETH25|SA40|RUSSELL|DXY|USDX|VIX)$/;
+/** Futures roots (oil, gas, metals, index and bond futures, grains, softs). */
+const FUTURES = /^(CL|NG|GC|SI|HG|PL|PA|ES|NQ|YM|RTY|ZB|ZN|ZF|ZT|ZC|ZS|ZW|KC|CC|SB|CT|HO|RB|BZ|MES|MNQ|MYM|M2K|MGC|MCL|FDAX|FESX)$/;
+/** Crypto tickers too short or too new for the substring rule below. */
+const CRYPTO_NAMES = /^(PEPE|ARB|SUI|APT|FIL|OP|INJ|SEI|TIA|WIF|BONK|JUP|FLOKI|RNDR|RENDER|IMX|STX|HBAR|ICP|AAVE|MKR|GRT|ALGO|EGLD|SAND|MANA|AXS|CRV|LDO|KAS|FET|WLD|ORDI|TAO|ENA|JTO|PYTH|STRK|ZRO|BOND)(USD|USDT|USDC)?$/;
+/** Commodity words that look like stock tickers. */
+const COMMODITY_NAMES = /^(OIL|GAS|COPPER|COCOA|COFFEE|SUGAR|CORN|WHEAT|SOYBEAN|COTTON)$/;
 /** Exchange suffixes of stock CFDs; ".JK" and ".IDX" are the Indonesia Stock Exchange. */
 const EXCHANGE = /[._\-:](US|NAS|NASDAQ|NYSE|NYS|OQ|ARCA|AMEX|JK|IDX)$/;
 /** Account-type suffixes brokers add to any symbol ("EURUSD.m", "AAPL.cash"). */
@@ -100,20 +106,26 @@ const ACCOUNT_SUFFIX = /[._\-](CASH|M|R|C|PRO|ECN|STP|RAW)$/;
 /**
  * Market of an MT5 symbol. Stock CFDs usually carry an exchange suffix or a
  * "#" prefix ("AAPL.US", "#TSLA", "NVDA.NAS", "BBCA.JK" for Indonesian
- * stocks); a bare ticker of 1-5 letters is a stock too.
+ * stocks); a bare ticker of 1-5 letters is a stock unless it is a known
+ * index, futures, crypto or commodity name.
  */
 export function inferMarket(symbol: string): TradeMarket {
   const upper = symbol.toUpperCase().trim();
-  // Brokers prefix some symbols, for example "#XMRUSD" for crypto CFDs.
-  const s = upper.replace(/^[^A-Z0-9]+/, "");
-  const base = s.replace(ACCOUNT_SUFFIX, "").replace(EXCHANGE, "");
+  // Brokers wrap or prefix some symbols: "#XMRUSD" for crypto CFDs, "[DJI30]" for indices.
+  const s = upper.replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, "");
+  const withoutAccount = s.replace(ACCOUNT_SUFFIX, "");
+  const base = withoutAccount.replace(EXCHANGE, "");
   if (BONDS.test(base)) return "bonds";
-  if (/^(XAU|XAG|XPT|XPD|GOLD|SILVER|USOIL|UKOIL|WTI|BRENT|XNG|NGAS)/.test(s)) return "commodities";
+  if (/^(XAU|XAG|XPT|XPD|GOLD|SILVER|USOIL|UKOIL|WTI|BRENT|XNG|NGAS|XTI|XBR)/.test(s) || COMMODITY_NAMES.test(base)) return "commodities";
+  if (FUTURES.test(base)) return "futures";
+  if (INDEX_NAMES.test(base)) return "indices";
+  if (CRYPTO_NAMES.test(base)) return "crypto";
+  // An exchange suffix or a "#" ticker marks a stock CFD, whatever letters it contains.
+  if (EXCHANGE.test(withoutAccount) || /^#[A-Z]{1,5}$/.test(upper)) return "stocks";
   if (/(BTC|ETH|SOL|XRP|LTC|DOGE|ADA|BNB|USDT|XMR|BCH|DOT|LINK|AVAX|MATIC|POL|TRX|SHIB|TON|XLM|ATOM|NEAR|UNI|ETC|DASH|ZEC)/.test(s)) return "crypto";
-  if (/(US30|US100|US500|US2000|NAS100|USTEC|SPX|SP500|DJ30|DOW|GER|DE40|DAX|UK100|FTSE|JP225|NIKKEI|HK50|AUS200|STOXX|IDX30|JKSE|IHSG|LQ45)/.test(s)) return "indices";
-  if (EXCHANGE.test(s.replace(ACCOUNT_SUFFIX, "")) || /^#[A-Z]{1,5}$/.test(upper)) return "stocks";
+  if (/(US30|US100|US500|US2000|NAS|SPX|SP500|DJ|DOW|GER|DE30|DE40|DAX|UK100|FTSE|JP225|NIKKEI|HK50|AUS200|STOXX|IDX30|JKSE|IHSG|LQ45|USTEC)/.test(s)) return "indices";
   if (/^[A-Z]{6}/.test(s)) return "forex";
-  if (/^[A-Z]{1,5}$/.test(base) && !NOT_STOCKS.test(base)) return "stocks";
+  if (/^[A-Z]{1,5}$/.test(base)) return "stocks";
   return "other";
 }
 

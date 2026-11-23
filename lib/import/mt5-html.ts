@@ -37,9 +37,56 @@ export function htmlTableRows(html: string, { skipHidden = true } = {}): Cell[][
  * file is read again with every cell.
  */
 export function parseMt5HtmlReport(bytes: Uint8Array): StatementResult | null {
-  const html = decodeText(bytes);
-  const read = (skipHidden: boolean) => parseStatement(rowsToText(htmlTableRows(html, { skipHidden })));
-  const visible = read(true);
-  if (visible?.trades.length) return visible;
-  return read(false) ?? visible;
+  const text = mt5HtmlReportText(decodeText(bytes));
+  return parseStatement(text);
+}
+
+/** A trade row starts with its date-time, like "2026.11.20 09:00:00". */
+const TRADE_ROW = /^\d{4}[.\-/]\d{2}[.\-/]\d{2}/;
+
+/**
+ * How well trade rows line up with their header: the share of rows under a
+ * Positions or Deals header, up to the next section, that start with a
+ * date-time and have exactly as many cells as that header.
+ */
+function alignment(rows: Cell[][]): number {
+  const isHeader = (row: Cell[]) => {
+    const cells = row.map((c) => String(c ?? "").trim().toLowerCase());
+    return cells.includes("profit") && (cells.includes("position") || cells.includes("deal"));
+  };
+  let matched = 0;
+  let total = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (!isHeader(rows[i])) continue;
+    const width = rows[i].length;
+    for (let j = i + 1; j < rows.length && !isHeader(rows[j]); j++) {
+      const first = String(rows[j][0] ?? "").trim();
+      // A section title (Orders, Results, ...) ends the table.
+      if (rows[j].filter((c) => String(c ?? "").trim()).length === 1 && !TRADE_ROW.test(first)) break;
+      if (!TRADE_ROW.test(first)) continue;
+      total++;
+      if (rows[j].length === width) matched++;
+    }
+  }
+  return total ? matched / total : 0;
+}
+
+/**
+ * The report's tables as tab-separated text for the statement parser. Hidden
+ * cells are dropped, unless keeping them lines the trade rows up with their
+ * header better (a report that hides a header cell but not the data cell, or
+ * the reverse), so columns never shift silently. A variant that reads trades
+ * always beats one that reads none.
+ */
+export function mt5HtmlReportText(html: string): string {
+  const visibleRows = htmlTableRows(html, { skipHidden: true });
+  const allRows = htmlTableRows(html, { skipHidden: false });
+  const variants = [
+    { text: rowsToText(visibleRows), score: alignment(visibleRows) },
+    { text: rowsToText(allRows), score: alignment(allRows) },
+  ].map((v) => ({ ...v, trades: parseStatement(v.text)?.trades.length ?? -1 }));
+  const [visible, all] = variants;
+  const preferred = all.score > visible.score ? all : visible;
+  const other = preferred === all ? visible : all;
+  return preferred.trades > 0 || other.trades <= 0 ? preferred.text : other.text;
 }

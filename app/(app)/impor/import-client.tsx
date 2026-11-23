@@ -9,6 +9,7 @@ import type { AccountCurrency } from "@/lib/types/trade";
 import { toAccountCurrency, type AccountRef, type AccountSuggestion, type NewAccountDraft } from "@/lib/import/accounts";
 import { MAX_AI_IMAGES, MAX_IMAGES, MAX_REPORT_CHARS, MAX_UPLOAD_BYTES } from "@/lib/import/limits";
 import { csvToRows, decodeText, fixXlsxEncoding, reportFileKind, rowsToText, type Cell } from "@/lib/import/report-file";
+import { mt5HtmlReportText } from "@/lib/import/mt5-html";
 import { factsFromStatement, importQuality, type ImportQuality, type SourceFacts } from "@/lib/import/quality";
 import { canCacheScreenshotRead, hashImage, mergeScreenshotReads, readCache, splitByImage, writeCache, type ScreenshotRead } from "@/lib/import/screenshot-cache";
 import { buildSaveBatches } from "@/lib/import/save-batches";
@@ -29,7 +30,8 @@ const formatDay = (iso: string | undefined) => (iso ? dayFormat.format(new Date(
 const PREVIEW_LIMIT = 300;
 
 export function ImportClient({ userScope }: { userScope: string }) {
-  const [mode, setMode] = useState<Mode>("screenshot");
+  // MT5 html/XLSX reports are the main input: exact, instant and free. Screenshots are the fallback.
+  const [mode, setMode] = useState<Mode>("broker_report");
   const [picked, setPicked] = useState<Picked[]>([]);
   const [report, setReport] = useState("");
   const [reportFile, setReportFile] = useState<string | null>(null);
@@ -161,8 +163,11 @@ export function ImportClient({ userScope }: { userScope: string }) {
     });
   }
 
-  /** `fresh`: ask the AI again even for screenshots read before. */
-  function read(reportText = report, fresh = false) {
+  /**
+   * `fresh`: ask the AI again even for screenshots read before.
+   * `fromFile`: an uploaded report file, read only in the browser, never by the AI.
+   */
+  function read(reportText = report, fresh = false, fromFile = false) {
     if (reading || saveLock.current) return;
     reset();
     const current = revision.current;
@@ -170,7 +175,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
     const source = mode;
     startReading(async () => {
       try {
-        const result = source === "screenshot" ? await readScreenshots(fresh, selected, current) : await readReport(reportText);
+        const result = source === "screenshot" ? await readScreenshots(fresh, selected, current) : await readReport(reportText, !fromFile);
         if (revision.current !== current) return;
         if (!result.ok) {
           setMessage({ tone: "error", text: result.error });
@@ -179,7 +184,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
         }
         setTrades(result.trades);
         setFacts(result.facts);
-        setReadCurrency(source === "screenshot" ? result.detected.currency : null);
+        setReadCurrency(result.detected.currency);
         setAccounts(result.accounts);
         setSuggestion(result.account);
         if (result.account.kind === "existing") {
@@ -366,9 +371,10 @@ export function ImportClient({ userScope }: { userScope: string }) {
 
   /**
    * Standard MT5 / broker tables are read right here in the browser (fast,
-   * exact, any size); only unknown formats go to the AI on the server.
+   * exact, any size). Only pasted text in an unknown format may go to the AI
+   * on the server; uploaded files never do.
    */
-  async function readReport(text: string): Promise<ReadResult> {
+  async function readReport(text: string, allowAi = true): Promise<ReadResult> {
     const statement = parseStatement(text);
     if (statement) {
       const valid = statement.trades.flatMap((t) => {
@@ -381,7 +387,17 @@ export function ImportClient({ userScope }: { userScope: string }) {
         symbols: [...new Set(valid.map((t) => t.symbol))],
       });
       const invalid = statement.trades.length - valid.length;
-      return { ok: true, trades: valid, invalid, note: null, detected, account, accounts, facts: factsFromStatement(statement, invalid) };
+      // EUR, GBP and others are read fine, but accounts support IDR, USD and USC only.
+      const note = statement.currency && !detected.currency
+        ? `Laporan memakai mata uang ${statement.currency}, yang belum didukung. Pilih akun tujuan dan mata uangnya secara manual.`
+        : null;
+      return { ok: true, trades: valid, invalid, note, detected, account, accounts, facts: factsFromStatement(statement, invalid) };
+    }
+    if (!allowAi) {
+      return {
+        ok: false,
+        error: "File ini tidak berisi tabel Positions atau Deals dari laporan History MT5. Export ulang laporan History dari MT5 (format HTML atau XLSX), lalu upload file itu.",
+      };
     }
     if (text.length > MAX_REPORT_CHARS) {
       return { ok: false, error: "Format laporan tidak dikenali. Pakai laporan History dari MT5 (Positions atau Deals)." };
@@ -394,8 +410,8 @@ export function ImportClient({ userScope }: { userScope: string }) {
       <div className="inline-flex w-fit rounded-lg border border-border bg-surface p-1 text-sm">
         {(
           [
+            ["broker_report", "Laporan MT5 (.html)"],
             ["screenshot", "Screenshot MT5 HP"],
-            ["broker_report", "Paste laporan broker"],
           ] as const
         ).map(([value, label]) => (
           <button
@@ -421,6 +437,7 @@ export function ImportClient({ userScope }: { userScope: string }) {
         </div>
       ) : (
         <div className="flex flex-col gap-3">
+          <ExportSteps />
           <ReportFileButton
             disabled={busy}
             onStart={reset}
@@ -429,11 +446,14 @@ export function ImportClient({ userScope }: { userScope: string }) {
               if (saveLock.current) return;
               setReport(text);
               setReportFile(name);
-              read(text);
+              read(text, false, true);
             }}
             onError={(text) => setMessage({ tone: "error", text })}
           />
           {reportFile && <p className="text-xs text-muted">Dari file: {reportFile}</p>}
+          <details className="group text-sm" open={report.length > 0 && !reportFile}>
+            <summary className="cursor-pointer text-muted hover:text-foreground">Atau paste teks laporan (email laporan harian broker)</summary>
+            <div className="mt-2">
           <textarea
             disabled={busy}
             value={report}
@@ -447,14 +467,19 @@ export function ImportClient({ userScope }: { userScope: string }) {
             placeholder="…atau paste isi email laporan harian / statement MT5 dari broker di sini"
             className="input min-h-48 font-mono text-sm"
           />
+            </div>
+          </details>
         </div>
       )}
 
       <div className="flex flex-wrap items-center gap-3">
-        <button type="button" onClick={() => read()} disabled={!canRead || busy} className="btn-primary">
-          {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
-          {reading ? "Sedang membaca…" : mode === "screenshot" ? "Baca screenshot" : "Baca laporan"}
-        </button>
+        {/* An uploaded file is read at once; the button is for screenshots and pasted text. */}
+        {(mode === "screenshot" || (!reportFile && report.trim().length > 0)) && (
+          <button type="button" onClick={() => read()} disabled={!canRead || busy} className="btn-primary">
+            {reading ? <Loader2 className="size-4 animate-spin" /> : <ScanText className="size-4" />}
+            {reading ? "Sedang membaca…" : mode === "screenshot" ? "Baca screenshot" : "Baca teks laporan"}
+          </button>
+        )}
         {mode === "screenshot" && picked.length > 0 && !reading && (
           <span className="text-sm text-muted">
             {picked.length} screenshot · trade yang muncul di beberapa screenshot hanya disimpan sekali
@@ -523,8 +548,9 @@ export function ImportClient({ userScope }: { userScope: string }) {
           />
           {readCurrency && readCurrency !== previewCurrency && (
             <p role="alert" className="border-b border-border bg-warn/10 px-4 py-2 text-sm text-warn">
-              Screenshot dibaca sebagai akun {readCurrency}, tapi akun tujuan memakai {previewCurrency}. Pilih akun {readCurrency}, atau
-              ganti pilihan mata uang di atas lalu baca ulang.
+              {mode === "screenshot"
+                ? `Screenshot dibaca sebagai akun ${readCurrency}, tapi akun tujuan memakai ${previewCurrency}. Pilih akun ${readCurrency}, atau ganti pilihan mata uang di atas lalu baca ulang.`
+                : `Laporan ini dari akun ${readCurrency}, tapi akun tujuan memakai ${previewCurrency}. Pilih akun ${readCurrency} supaya angka tampil dengan mata uang yang benar.`}
             </p>
           )}
           {quality && <ImportQualityCard quality={quality} duplicates={duplicates} screenshot={mode === "screenshot"} currency={previewCurrency} />}
@@ -641,6 +667,25 @@ function savedQualityText(q: ImportQuality, currency: AccountCurrency) {
     .join(" ");
 }
 
+/** How to get the MT5 History report as an .html file. */
+function ExportSteps() {
+  return (
+    <ol className="list-decimal space-y-1 rounded-lg border border-border bg-surface-2/40 py-3 pl-8 pr-4 text-sm text-muted marker:text-foreground">
+      <li>
+        Di <span className="text-foreground">MT5 HP</span>, buka <span className="text-foreground">History</span>, lalu pilih{" "}
+        <span className="text-foreground">Report / Laporan</span> dan atur periodenya. Di MT5 PC: klik kanan tab History → Report → HTML.
+      </li>
+      <li>
+        Simpan atau bagikan laporan sebagai file <span className="text-foreground">.html</span> (misalnya ke Files atau Google Drive).
+      </li>
+      <li>
+        Upload file itu di sini. Dibaca langsung di perangkatmu, tanpa AI dan tanpa kuota; mata uang akun terdeteksi otomatis.
+      </li>
+      <li className="list-none -ml-4 text-xs">Nama menu bisa sedikit berbeda tergantung versi MT5 dan broker.</li>
+    </ol>
+  );
+}
+
 /** Reads XLSX, HTML, CSV or TXT reports from MT5 PC in the browser and returns table text. */
 function ReportFileButton({
   disabled,
@@ -680,7 +725,7 @@ function ReportFileButton({
         text = sheets.map((sheet) => rowsToText(sheet.data as Cell[][])).join("\n\n");
       } else {
         const raw = decodeText(new Uint8Array(await file.arrayBuffer()));
-        text = kind === "html" ? rowsToText(htmlToRows(raw)) : kind === "csv" ? rowsToText(csvToRows(raw)) : raw;
+        text = kind === "html" ? mt5HtmlReportText(raw) : kind === "csv" ? rowsToText(csvToRows(raw)) : raw;
       }
       if (fileRequest.current !== current) return;
       if (text.trim().length < 20) return onError("File kosong atau tidak berisi tabel trade.");
@@ -707,8 +752,8 @@ function ReportFileButton({
       >
         {loading ? <Loader2 className="size-5 animate-spin text-muted" /> : <FileSpreadsheet className="size-5 text-muted" />}
         <span>
-          <span className="font-medium">Upload file laporan MT5 PC</span>
-          <span className="text-muted"> · XLSX, HTML, CSV</span>
+          <span className="font-medium">Upload laporan MT5 (.html)</span>
+          <span className="text-muted"> · juga XLSX atau CSV dari MT5 PC</span>
         </span>
       </button>
       <input
@@ -724,17 +769,6 @@ function ReportFileButton({
         }}
       />
     </>
-  );
-}
-
-/** HTML report tables → rows of cell text, expanding colspan so columns stay aligned. */
-function htmlToRows(html: string): Cell[][] {
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  return Array.from(doc.querySelectorAll("tr"), (tr) =>
-    Array.from(tr.querySelectorAll("th, td")).flatMap((cell) => {
-      const span = Math.max(1, Number((cell as HTMLTableCellElement).colSpan) || 1);
-      return [cell.textContent?.trim() ?? "", ...Array<string>(span - 1).fill("")];
-    }),
   );
 }
 

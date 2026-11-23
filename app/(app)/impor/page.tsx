@@ -15,7 +15,7 @@ export default function ImporPage() {
       <header>
         <h1 className="text-2xl font-semibold">Impor trade</h1>
         <p className="mt-1 max-w-2xl text-sm text-muted">
-          Upload screenshot tab History di MT5 HP, atau paste laporan harian dari broker. Semua trade dibaca otomatis,
+          Upload laporan History MT5 dalam format .html (dari MT5 HP atau PC), atau screenshot tab History bila belum bisa export. Semua trade dibaca otomatis,
           kamu cek sebentar, lalu simpan. Tidak perlu ketik satu per satu.
         </p>
       </header>
